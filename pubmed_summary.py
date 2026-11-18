@@ -9,6 +9,7 @@ os.environ["HF_HOME"]="~/.cache/huggingface/datasets"
 
 from sentence_transformers import SentenceTransformer
 import outlines
+from openai import OpenAI
 from outlines import models, generate
 import torch
 import uuid
@@ -281,14 +282,10 @@ def get_summary(query, st_model, table, rag_prompt, examples, api_key, exclude_G
     print(f"\tPrompt time: {time.time() - start}", flush=True)
 
     start = time.time()
-    # load openAI model
-    model = models.openai("gpt-6-luna", api_key=api_key)
+    # load openAI client (called directly: outlines 0.1.1 always sends max_tokens=None,
+    # which newer models reject)
+    client = OpenAI(api_key=api_key)
     print(f"\tModel time: {time.time() - start}", flush=True)
-
-    start = time.time()
-    # create generator
-    generator = generate.text(model)
-    print(f"\tGenerator time: {time.time() - start}", flush=True)
 
     # Remove vector field from results before returning
     for result in results:
@@ -296,7 +293,11 @@ def get_summary(query, st_model, table, rag_prompt, examples, api_key, exclude_G
 
     start = time.time()
     # feed prompt to generator
-    summary = generator(prompt)
+    completion = client.chat.completions.create(
+        model="gpt-6-luna",
+        messages=[{"role": "user", "content": prompt}],
+    )
+    summary = completion.choices[0].message.content
     print(f"\tSummary time: {time.time() - start}", flush=True)
 
     return summary, results, prompt
