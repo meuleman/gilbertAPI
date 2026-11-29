@@ -18,7 +18,7 @@ import prompts
 # of the responses is kept (always empty) for compatibility with older frontends.
 #
 # The prompt is chosen by the server only. The request carries just the `query`; a `prompt` or
-# `narration` sent by an (older or malicious) client is ignored.
+# `narration` sent by a client is ignored.
 
 # guard rail: real queries are a few hundred to ~20k characters
 MAX_QUERY_CHARS = 50_000

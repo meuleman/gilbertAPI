@@ -15,7 +15,7 @@ import os
 
 from llm_errors import LLMError, describe, set_usage
 
-DEFAULT_MAX_TOKENS = 1024  # a narration is 1-2 sentences; this also bounds what abuse can cost
+DEFAULT_MAX_TOKENS = 1024  # a narration is 1-2 sentences
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_EFFORT = "low"
 

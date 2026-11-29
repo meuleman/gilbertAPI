@@ -1,55 +1,50 @@
-# NarrativeGenomics
-region_narration: Narrating the human genome through similarity search with different genomic data sets. 
+# gilbertAPI
 
-annotation_improvement: Improving genomic annotations by denoising DHS and GWAS data patterns.
+Back-end API for [Gilbert](https://github.com/meuleman/gilbert), a web application for exploring and narrating genomic
+datasets along the genome. The API is a small [Flask](https://flask.palletsprojects.com/) service that serves the data
+queries the front-end needs and generates short natural-language summaries of genomic regions.
 
+## What it does
 
-## Narration summaries (LLM)
+- **Region and track queries:** looks up annotations (chromatin states, accessibility, motifs, GWAS traits, genes and
+  gene sets) for genomic regions at different scales.
+- **Enrichment and filtering:** gene-set and region-set enrichment, and filtering of regions by their annotations.
+- **Summaries:** turns a structured description of a region, or of a set of regions, into a short narrative using a
+  language model. The prompts live in `prompts/` as plain text files, and the model provider is configurable.
 
-The `/pubmedSummary/*` endpoints turn a textual description of a region (or region set) into a one-sentence narrative with an LLM.
-There is no retrieval step: the prompt contains only the instructions, a few examples and the query.
+## Layout
 
-- **Prompts** are plain text files in `prompts/` (`single_region.txt`, `region_set.txt`), read on every request, so edits apply
-  immediately. `python prompt_stats.py` shows how big each part is. Requests cannot supply their own prompt; only `query` is used.
-- **Backend** is chosen in `gilbert.env` (template: `gilbert.env.example`): `LLM_PROVIDER=anthropic` for Claude (`llm_anthropic.py`),
-  or `openai` (default) for OpenAI or any OpenAI-compatible server (`llm.py`). If the model is unavailable the endpoints answer
-  `503` and the web app shows that no narration is available.
-- **Logs** are one JSON object per line, one file per day, in `$DATA_PATH/pubmed_summary/logs/{requests,feedback}/` (`logger.py`).
-  Read them with `pandas.read_json(path, lines=True)` or `jq`. Each request record has the query, the summary, the backend
-  (`anthropic:claude-haiku-5-5`), the latency, and a fingerprint of the prompt file used. (The earlier Parquet logs were corrupted
-  by concurrent writers and stopped in May 2025.)
-- **Dependencies:** `pip install anthropic` (Claude) and/or `openai`, plus `flask`, `flask-cors` and `jinja2`.
+| Path | Purpose |
+|---|---|
+| `region_narration.py`, `wsgi.py` | Flask app and entry point |
+| `csns.py`, `gwas.py`, `genes.py`, `geneset_enrichment.py`, `region_set_enrichment.py`, `data_filtering.py`, `filtering_without_order.py` | Data endpoints |
+| `pubmed_summary.py`, `llm*.py`, `prompts.py`, `prompts/` | Summary endpoints, model clients and prompt files |
+| `compare.py`, `usage_report.py`, `prompt_stats.py`, `eval/` | Small command-line tools for working on prompts |
+| `tests/` | Automated tests |
 
-Abuse protection is not in this repo: set a monthly spend limit in the Anthropic console, and rate-limit the endpoint in nginx, e.g.
+## Running locally
 
-```nginx
-# in the http {} context (e.g. /etc/nginx/nginx.conf):
-limit_req_zone $binary_remote_addr zone=gilbert_summary:10m rate=30r/m;
-# in gilbert.conf, before the general `location /api/` block:
-location /api/pubmedSummary/ {
-    limit_req zone=gilbert_summary burst=20 nodelay;
-    proxy_pass http://127.0.0.1:5001/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-}
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.20250516.txt   # pinned versions; add `anthropic` for Claude
+cp gilbert.env.example gilbert.env      # then edit: data location and model settings
+set -a; source gilbert.env; set +a
+flask --app region_narration run
 ```
 
-Tests (no data files or model needed): `pip install pytest flask openai anthropic && pytest tests`
+The data files the endpoints read are not part of this repository; `DATA_PATH` points to where they are stored.
+Settings are read from environment variables (see `gilbert.env.example`). Summaries need a configured model
+provider; without one the summary endpoints report that no summary is available and the rest of the API works.
 
-### Comparing prompts / models
+## Tests
 
-`compare.py` runs the same queries (`eval/cases.jsonl`: real logged queries with the earlier GPT output as
-reference) through several setups and writes a side-by-side report to `eval/out/` (ignored by git):
+```bash
+pip install pytest flask openai anthropic
+pytest tests
+```
 
-    python compare.py --env-file ~/gilbert.env --blind \
-      --setup "current:prompt=prompts/single_region.txt,model=claude-haiku-5-5" \
-      --setup "proposed:prompt=prompts/proposed/single_region.txt,model=claude-haiku-5-5"
+The tests use local fake servers instead of real model services.
 
-`--blind` hides the setup names (random A/B order per case; the key goes to `*.key.json`). Setup options:
-`prompt=`, `model=`, `effort=`, `provider=`, `max_tokens=`. Use `--limit 3` for a cheap smoke test.
+## License
 
-### Cost
-
-`python usage_report.py <requests-*.jsonl> [--price-in 0.10 --price-out 0.50]` sums the token usage that is
-logged with every request and estimates the cost. For Claude the fixed part of each prompt (instructions and
-examples, everything before the "Task" block) is sent as a cache breakpoint (`LLM_CACHE=5m|1h|off`, default 5m).
+GPL-3.0, see [LICENSE](LICENSE).
