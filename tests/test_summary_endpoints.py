@@ -125,7 +125,7 @@ def test_single_region_summary_uses_server_prompt(client):
 def test_region_set_endpoint_uses_region_set_prompt(client):
     r = client.post("/pubmedSummary/pubmed_region_set_summary", json={"query": "Lymphoid DHS domain @ 64kbp 30%"})
     assert r.status_code == 200
-    assert "narrating a set of genomic regions" in sent_prompt()
+    assert "narrations of a set of human genomic regions" in sent_prompt()
 
 
 def test_client_supplied_prompt_and_narration_are_ignored(client):
