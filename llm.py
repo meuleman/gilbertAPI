@@ -59,6 +59,11 @@ def get_config(environ=None):
 
 _clients = {}
 
+# Replies are tiny, so do not negotiate brotli/zstd compression: a mismatched `brotli` package in the
+# venv breaks httpx's decoder ("Decompressor.decompress() got an unexpected keyword argument
+# 'output_buffer_limit'") and every call then fails with a connection error.
+NO_BROTLI = {"Accept-Encoding": "gzip, deflate"}
+
 
 def _get_client(config):
     """One client per distinct (base_url, key, timeout), created lazily so importing this module stays cheap."""
@@ -70,6 +75,7 @@ def _get_client(config):
             api_key=config["api_key"],
             timeout=config["timeout"],
             max_retries=1,
+            default_headers=NO_BROTLI,
         )
     return _clients[key]
 
