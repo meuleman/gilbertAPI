@@ -13,7 +13,7 @@ Not used: LLM_TEMPERATURE (current Claude models reject non-default sampling par
 """
 import os
 
-from llm_errors import LLMError
+from llm_errors import LLMError, describe
 
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_TIMEOUT = 120.0
@@ -71,7 +71,7 @@ def generate(prompt):
     try:
         response = _get_client(config).messages.create(**kwargs)
     except Exception as e:  # network errors, timeouts, auth, rate limits, overloaded, ...
-        raise LLMError(f"{type(e).__name__}: {e}") from e
+        raise LLMError(describe(e)) from e
 
     if response.stop_reason == "refusal":
         raise LLMError(f"The model declined to answer (stop_details: {getattr(response, 'stop_details', None)}).")

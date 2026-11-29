@@ -21,7 +21,7 @@ import os
 
 from jinja2.sandbox import SandboxedEnvironment
 
-from llm_errors import LLMError  # noqa: F401  (re-exported: callers use llm.LLMError)
+from llm_errors import LLMError, describe  # noqa: F401  (LLMError is re-exported: callers use llm.LLMError)
 
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 DEFAULT_TIMEOUT = 120.0
@@ -100,7 +100,7 @@ def generate(prompt):
     try:
         completion = _get_client(config).chat.completions.create(**kwargs)
     except Exception as e:  # network errors, timeouts, auth, model not found, ...
-        raise LLMError(f"{type(e).__name__}: {e}") from e
+        raise LLMError(describe(e)) from e
 
     text = completion.choices[0].message.content if completion.choices else None
     if not text or not text.strip():
