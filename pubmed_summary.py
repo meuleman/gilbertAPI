@@ -108,6 +108,7 @@ def summarize(request_type, prompt_name):
         "latency_s": round(elapsed, 2),
         "summary": summary,
         "cached": cached,
+        "usage": None if cached else llm.last_usage(),  # tokens billed for this request
     })
 
     return json_response({"summary": summary, "results": [], "request_id": request_id})

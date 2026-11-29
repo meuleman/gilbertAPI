@@ -77,7 +77,8 @@ def run_one(setup, query):
             text = llm.generate(llm.render_prompt(template, query=query))
         except Exception as e:  # keep going: one failed call should not lose the whole comparison
             text = f"[ERROR: {e}]"
-        return {"text": text, "seconds": round(time.time() - start, 1), "backend": llm.describe_backend()}
+        return {"text": text, "seconds": round(time.time() - start, 1), "backend": llm.describe_backend(),
+                "usage": llm.last_usage() or {}}
 
 
 def main(argv=None):
@@ -109,12 +110,16 @@ def main(argv=None):
             report.append(f"- **{s['name']}**: prompt `{s['prompt']}` {s['env'] or ''}")
         report.append("")
     totals = {s["name"]: 0.0 for s in setups}
+    tokens = {s["name"]: [0, 0] for s in setups}  # input (incl. cached), output
 
     for n, case in enumerate(cases, 1):
         print(f"[{n}/{len(cases)}] {case['id']} ...", file=sys.stderr, flush=True)
         results = [(s, run_one(s, case["query"])) for s in setups]
         for s, r in results:
             totals[s["name"]] += r["seconds"]
+            u = r["usage"]
+            tokens[s["name"]][0] += sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
+            tokens[s["name"]][1] += u.get("output_tokens") or 0
         if args.blind:
             rng.shuffle(results)
         head = case["query"] if len(case["query"]) < 700 else case["query"][:700] + f" ... [{len(case['query'])} chars]"
@@ -128,7 +133,10 @@ def main(argv=None):
             if args.blind:
                 key.setdefault(case["id"], {})[label] = s["name"]
     report.append("---")
-    report.append("Total latency: " + ", ".join(f"{k} {v:.0f}s" for k, v in totals.items()) if not args.blind else "")
+    if not args.blind:  # latency and token counts would give the setups away
+        n_cases = max(len(cases), 1)
+        report.append("Per case, average: " + "; ".join(
+            f"{k}: {totals[k] / n_cases:.1f}s, {tokens[k][0] / n_cases:,.0f} input + {tokens[k][1] / n_cases:,.0f} output tokens" for k in totals))
     text = "\n".join(report)
     path = os.path.join(out_dir, f"{stamp}.md")
     open(path, "w", encoding="utf-8").write(text + "\n")

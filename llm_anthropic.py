@@ -13,7 +13,7 @@ Not used: LLM_TEMPERATURE (current Claude models reject non-default sampling par
 """
 import os
 
-from llm_errors import LLMError, describe
+from llm_errors import LLMError, describe, set_usage
 
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_TIMEOUT = 120.0
@@ -36,6 +36,7 @@ def get_config(environ=None):
         "effort": effort,
         "timeout": float(env.get("LLM_TIMEOUT") or DEFAULT_TIMEOUT),
         "max_tokens": int(env.get("LLM_MAX_TOKENS") or DEFAULT_MAX_TOKENS),
+        "cache": (env.get("LLM_CACHE") or "5m").strip().lower(),
         # tests and proxies can point the client elsewhere; unset = api.anthropic.com
         "base_url": (env.get("ANTHROPIC_BASE_URL") or "").strip() or None,
     }
@@ -63,13 +64,28 @@ def _get_client(config):
     return _clients[key]
 
 
+# The prompt files end with a "Task" block holding the query; everything before it (instructions and
+# examples, several thousand tokens) is identical for every request, so it can be cached: later
+# requests read it at a tenth of the input price. LLM_CACHE=5m|1h|off (default 5m).
+TASK_MARKER = "\nTask\n--------\n"
+
+
+def build_content(prompt, cache):
+    head, marker, tail = prompt.rpartition(TASK_MARKER)
+    if cache == "off" or not marker:
+        return prompt
+    control = {"type": "ephemeral"} if cache == "5m" else {"type": "ephemeral", "ttl": "1h"}
+    return [{"type": "text", "text": head + marker, "cache_control": control},
+            {"type": "text", "text": tail}]
+
+
 def generate(prompt):
     """Sends `prompt` as a single user message and returns the stripped text of the reply."""
     config = get_config()
     kwargs = {
         "model": config["model"],
         "max_tokens": config["max_tokens"],
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": build_content(prompt, config["cache"])}],
     }
     if config["effort"]:
         kwargs["output_config"] = {"effort": config["effort"]}
@@ -79,6 +95,11 @@ def generate(prompt):
     except Exception as e:  # network errors, timeouts, auth, rate limits, overloaded, ...
         raise LLMError(describe(e)) from e
 
+    u = getattr(response, "usage", None)
+    if u is not None:
+        set_usage({"input_tokens": getattr(u, "input_tokens", None), "output_tokens": getattr(u, "output_tokens", None),
+                   "cache_read_tokens": getattr(u, "cache_read_input_tokens", None),
+                   "cache_write_tokens": getattr(u, "cache_creation_input_tokens", None)})
     if response.stop_reason == "refusal":
         raise LLMError(f"The model declined to answer (stop_details: {getattr(response, 'stop_details', None)}).")
     # thinking blocks may precede the answer: keep only the text blocks

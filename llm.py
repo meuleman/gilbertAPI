@@ -21,7 +21,7 @@ import os
 
 from jinja2.sandbox import SandboxedEnvironment
 
-from llm_errors import LLMError, describe  # noqa: F401  (LLMError is re-exported: callers use llm.LLMError)
+from llm_errors import LLMError, describe, set_usage, last_usage  # noqa: F401  (LLMError is re-exported: callers use llm.LLMError)
 
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 DEFAULT_TIMEOUT = 120.0
@@ -90,6 +90,7 @@ def get_provider(environ=None):
 
 def generate(prompt):
     """Sends `prompt` as a single user message and returns the stripped text of the reply."""
+    set_usage(None)
     if get_provider() == "anthropic":
         import llm_anthropic
         return llm_anthropic.generate(prompt)
@@ -108,6 +109,11 @@ def generate(prompt):
     except Exception as e:  # network errors, timeouts, auth, model not found, ...
         raise LLMError(describe(e)) from e
 
+    u = getattr(completion, "usage", None)
+    if u is not None:
+        details = getattr(u, "prompt_tokens_details", None)
+        set_usage({"input_tokens": getattr(u, "prompt_tokens", None), "output_tokens": getattr(u, "completion_tokens", None),
+                   "cache_read_tokens": getattr(details, "cached_tokens", None)})
     text = completion.choices[0].message.content if completion.choices else None
     if not text or not text.strip():
         raise LLMError("The model returned an empty response.")

@@ -45,7 +45,7 @@ class FakeLLM(BaseHTTPRequestHandler):
             payload = {"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
                        "content": [{"type": "text", "text": " Claude summary. "}],
                        "stop_reason": "refusal" if FakeLLM.mode == "refusal" else "end_turn",
-                       "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                       "stop_sequence": None, "usage": {"input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 5}}
         else:
             payload = {"id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
                        "choices": [{"index": 0, "finish_reason": "stop",
@@ -233,10 +233,15 @@ def test_claude_summary(claude):
     assert body["model"] == "claude-haiku-5-5" and body["max_tokens"] == 4096
     assert body["output_config"] == {"effort": "low"}
     assert "temperature" not in body and "thinking" not in body
-    assert body["messages"][0]["content"].rstrip().endswith("Query: 1bp SCALE; Cardiac DHS domain @ 16kbp\nSummary:")
     headers = {k.lower(): v for k, v in sent["headers"].items()}  # the SDK sends the key as Bearer token or x-api-key
     assert "sk-ant-test" in (headers.get("authorization", "") + headers.get("x-api-key", ""))
     assert read_log("requests")[-1]["backend"] == "anthropic:claude-haiku-5-5"
+    assert read_log("requests")[-1]["usage"] == {"input_tokens": 11, "output_tokens": 7, "cache_read_tokens": 5, "cache_write_tokens": None}
+    # the stable part of the prompt (instructions + examples) is a cache breakpoint; the query is not
+    content = body["messages"][0]["content"]
+    assert content[0]["cache_control"] == {"type": "ephemeral"} and "cache_control" not in content[1]
+    assert content[1]["text"].rstrip().endswith("Summary:") and "Query: 1bp SCALE" in content[1]["text"]
+    assert "Query:" not in content[0]["text"].split("Task")[-1]
 
 
 def test_claude_refusal_gives_503(claude):

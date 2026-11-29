@@ -1,3 +1,17 @@
+import threading
+
+_local = threading.local()
+
+
+def set_usage(usage):
+    """Token usage of the most recent call in this thread (dict or None); logged with each request."""
+    _local.usage = usage
+
+
+def last_usage():
+    return getattr(_local, "usage", None)
+
+
 class LLMError(Exception):
     """Raised when a summary cannot be generated (misconfiguration, timeout, backend down, ...)."""
 

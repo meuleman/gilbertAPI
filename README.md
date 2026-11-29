@@ -47,3 +47,9 @@ reference) through several setups and writes a side-by-side report to `eval/out/
 
 `--blind` hides the setup names (random A/B order per case; the key goes to `*.key.json`). Setup options:
 `prompt=`, `model=`, `effort=`, `provider=`, `max_tokens=`. Use `--limit 3` for a cheap smoke test.
+
+### Cost
+
+`python usage_report.py <requests-*.jsonl> [--price-in 0.10 --price-out 0.50]` sums the token usage that is
+logged with every request and estimates the cost. For Claude the fixed part of each prompt (instructions and
+examples, everything before the "Task" block) is sent as a cache breakpoint (`LLM_CACHE=5m|1h|off`, default 5m).
