@@ -119,7 +119,7 @@ def test_single_region_summary_uses_server_prompt(client):
     assert sent["body"]["model"] == "test-model" and sent["body"]["max_tokens"] == 77
     assert sent_prompt().rstrip().endswith("Query: 1bp SCALE; Cardiac DHS domain @ 16kbp\nSummary:")
     assert "abstract" not in sent_prompt().lower()  # no retrieval any more
-    assert "only on the evidence" in sent_prompt()   # grounding rule is part of the prompt
+    assert "Every observation you mention must be in the query" in sent_prompt()   # grounding rule is part of the prompt
 
 
 def test_region_set_endpoint_uses_region_set_prompt(client):
@@ -133,7 +133,7 @@ def test_client_supplied_prompt_and_narration_are_ignored(client):
     r = client.post("/pubmedSummary/pubmed_summary",
                     json={"query": "q", "prompt": evil, "narration": {"huge": "x" * 1000}})
     assert r.status_code == 200
-    assert "write a poem" not in sent_prompt() and "narrating genomic regions" in sent_prompt()
+    assert "write a poem" not in sent_prompt() and "narrations of a human genomic region" in sent_prompt()
 
 
 def test_prompt_endpoints_are_gone(client):
@@ -184,7 +184,7 @@ def test_requests_and_feedback_are_logged_as_jsonl(client):
     assert row["query"] == "logged query" and row["summary"] == "Fake summary."
     assert row["type"] == "single_region" and row["backend"] == "openai:test-model" and row["timestamp"]
     assert row["prompt"].startswith("single_region@") and len(row["prompt"]) == len("single_region@") + 12
-    assert "narrating genomic regions" not in json.dumps(row)  # the prompt text itself is not stored
+    assert "narrations of a human genomic region" not in json.dumps(row)  # the prompt text itself is not stored
 
     assert client.post("/pubmedSummary/feedback", json={"request_id": rid, "feedback": "👍"}).status_code == 200
     assert client.post("/pubmedSummary/feedback", json={"request_id": rid}).status_code == 400

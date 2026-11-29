@@ -19,7 +19,8 @@ def tokens(n_chars):
 
 for path in files:
     text = open(path, encoding="utf-8").read()
-    i, j = text.find("\nExamples\n"), text.find("\nTask\n")
+    i = max(text.find("\nExamples\n"), text.find("\nExample\n"))
+    j = text.find("\nTask\n")
     print(f"\n=== {os.path.relpath(path, here)}: {len(text):,} chars, about {tokens(len(text)):,} tokens")
     if i < 0 or j < 0:
         print("  (no 'Examples' / 'Task' sections found)")
