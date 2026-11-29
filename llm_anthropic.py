@@ -1,0 +1,82 @@
+"""
+Claude backend (Anthropic Messages API) for the narration summaries; selected with LLM_PROVIDER=anthropic.
+Kept separate from llm.py, which speaks the OpenAI-compatible chat-completions protocol.
+
+  LLM_MODEL        Required, e.g. claude-haiku-5-5 (fast and cheap: $0.10 / $0.50 per million input / output tokens
+                   for prompts under 100k tokens). No default on purpose: pricing differs a lot between models.
+  LLM_API_KEY      API key. Falls back to ANTHROPIC_API_KEY.
+  LLM_EFFORT       Thinking effort: low | medium | high | xhigh | max (default low; set empty to leave to the model).
+  LLM_MAX_TOKENS   Cap on generated tokens, including thinking (default 4096).
+  LLM_TIMEOUT      Seconds to wait for a response (default 120).
+
+Not used: LLM_TEMPERATURE (current Claude models reject non-default sampling parameters).
+"""
+import os
+
+from llm_errors import LLMError
+
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_TIMEOUT = 120.0
+DEFAULT_EFFORT = "low"
+
+
+def get_config(environ=None):
+    env = os.environ if environ is None else environ
+    model = (env.get("LLM_MODEL") or "").strip() or None
+    if model is None:
+        raise LLMError("LLM_MODEL must be set when LLM_PROVIDER=anthropic (e.g. claude-haiku-5-5).")
+    api_key = (env.get("LLM_API_KEY") or env.get("ANTHROPIC_API_KEY") or "").strip() or None
+    if api_key is None:
+        raise LLMError("No API key: set LLM_API_KEY or ANTHROPIC_API_KEY.")
+    effort = env.get("LLM_EFFORT")
+    effort = DEFAULT_EFFORT if effort is None else effort.strip() or None  # empty string = do not send
+    return {
+        "model": model,
+        "api_key": api_key,
+        "effort": effort,
+        "timeout": float(env.get("LLM_TIMEOUT") or DEFAULT_TIMEOUT),
+        "max_tokens": int(env.get("LLM_MAX_TOKENS") or DEFAULT_MAX_TOKENS),
+        # tests and proxies can point the client elsewhere; unset = api.anthropic.com
+        "base_url": (env.get("ANTHROPIC_BASE_URL") or "").strip() or None,
+    }
+
+
+_clients = {}
+
+
+def _get_client(config):
+    key = (config["api_key"], config["timeout"], config["base_url"])
+    if key not in _clients:
+        import anthropic  # imported here so that the app starts even if the package is missing
+        _clients[key] = anthropic.Anthropic(
+            api_key=config["api_key"],
+            timeout=config["timeout"],
+            max_retries=1,
+            **({"base_url": config["base_url"]} if config["base_url"] else {}),
+        )
+    return _clients[key]
+
+
+def generate(prompt):
+    """Sends `prompt` as a single user message and returns the stripped text of the reply."""
+    config = get_config()
+    kwargs = {
+        "model": config["model"],
+        "max_tokens": config["max_tokens"],
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if config["effort"]:
+        kwargs["output_config"] = {"effort": config["effort"]}
+
+    try:
+        response = _get_client(config).messages.create(**kwargs)
+    except Exception as e:  # network errors, timeouts, auth, rate limits, overloaded, ...
+        raise LLMError(f"{type(e).__name__}: {e}") from e
+
+    if response.stop_reason == "refusal":
+        raise LLMError(f"The model declined to answer (stop_details: {getattr(response, 'stop_details', None)}).")
+    # thinking blocks may precede the answer: keep only the text blocks
+    text = "".join(block.text for block in response.content if block.type == "text").strip()
+    if not text:
+        raise LLMError(f"The model returned no text (stop_reason: {response.stop_reason}).")
+    return text

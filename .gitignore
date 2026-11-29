@@ -13,3 +13,6 @@ region_narration/region_narration_app/package.json
 .DS_Store
 # data
 .tbi
+# local configuration with secrets
+gilbert.env
+eval/out/
