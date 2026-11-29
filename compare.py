@@ -4,8 +4,8 @@ Compare narration setups (prompt file x model x effort) side by side on a fixed 
 
   python compare.py --env-file ~/gilbert.env \\
       --setup "current:prompt=prompts/single_region.txt,model=claude-haiku-5-5" \\
-      --setup "proposed:prompt=prompts/proposed/single_region.txt,model=claude-haiku-5-5" \\
-      --setup "proposed-med:prompt=prompts/proposed/single_region.txt,model=claude-haiku-5-5,effort=medium"
+      --setup "candidate:prompt=/path/to/candidate_single_region.txt,model=claude-haiku-5-5" \\
+      --setup "candidate-med:prompt=/path/to/candidate_single_region.txt,model=claude-haiku-5-5,effort=medium"
 
 Options of a setup (after "name:"), comma separated:  prompt=<file> (required), model=, effort=,
 provider= (anthropic|openai), max_tokens=.  Anything not given comes from the environment / --env-file.
@@ -18,7 +18,7 @@ provider= (anthropic|openai), max_tokens=.  Anything not given comes from the en
   --limit N                  only the first N cases (cheap smoke test)
 
 Writes eval/out/<timestamp>.md (the report) and, with --blind, <timestamp>.key.json. Real API calls
-are made: ~1-2k input tokens per call with the proposed prompts, ~7k with the current ones.
+are made (about 1-2k input tokens per call with the current prompts).
 """
 import argparse
 import json
