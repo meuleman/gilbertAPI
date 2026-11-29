@@ -119,6 +119,6 @@ def test_anthropic_config():
     with pytest.raises(llm.LLMError):
         llm_anthropic.get_config({"LLM_MODEL": "claude-haiku-5-5"})  # no key
     c = llm_anthropic.get_config({"LLM_MODEL": "claude-haiku-5-5", "ANTHROPIC_API_KEY": "k"})
-    assert (c["effort"], c["max_tokens"]) == ("low", 4096)
+    assert (c["effort"], c["max_tokens"]) == ("low", 1024)
     c = llm_anthropic.get_config({"LLM_MODEL": "m", "LLM_API_KEY": "k", "ANTHROPIC_API_KEY": "other", "LLM_EFFORT": "", "LLM_MAX_TOKENS": "99"})
     assert (c["api_key"], c["effort"], c["max_tokens"]) == ("k", None, 99)

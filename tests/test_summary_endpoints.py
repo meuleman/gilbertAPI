@@ -230,7 +230,7 @@ def test_claude_summary(claude):
     sent = FakeLLM.requests[0]
     assert sent["path"] == "/v1/messages"
     body = sent["body"]
-    assert body["model"] == "claude-haiku-5-5" and body["max_tokens"] == 4096
+    assert body["model"] == "claude-haiku-5-5" and body["max_tokens"] == 1024
     assert body["output_config"] == {"effort": "low"}
     assert "temperature" not in body and "thinking" not in body
     headers = {k.lower(): v for k, v in sent["headers"].items()}  # the SDK sends the key as Bearer token or x-api-key

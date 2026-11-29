@@ -6,7 +6,7 @@ Kept separate from llm.py, which speaks the OpenAI-compatible chat-completions p
                    for prompts under 100k tokens). No default on purpose: pricing differs a lot between models.
   LLM_API_KEY      API key. Falls back to ANTHROPIC_API_KEY.
   LLM_EFFORT       Thinking effort: low | medium | high | xhigh | max (default low; set empty to leave to the model).
-  LLM_MAX_TOKENS   Cap on generated tokens, including thinking (default 4096).
+  LLM_MAX_TOKENS   Cap on generated tokens, including thinking (default 1024).
   LLM_TIMEOUT      Seconds to wait for a response (default 120).
 
 Not used: LLM_TEMPERATURE (current Claude models reject non-default sampling parameters).
@@ -15,7 +15,7 @@ import os
 
 from llm_errors import LLMError, describe, set_usage
 
-DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MAX_TOKENS = 1024  # a narration is 1-2 sentences; this also bounds what abuse can cost
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_EFFORT = "low"
 
