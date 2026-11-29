@@ -93,9 +93,7 @@ geneset_enrichment = GenesetEnrichment(geneset_bin_path)
 
 ###############
 
-####PUBMED SUMMARY####
-MODEL_ID = "nomic-ai/nomic-embed-text-v1.5"
-LANCEDB_URI = os.path.join(DATA_PATH, "pubmed_summary/lancedb")
+####SUMMARY LOGGING####
 LOGGING_DIR = os.path.join(DATA_PATH, "pubmed_summary/logs/")
 
 ######################
