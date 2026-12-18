@@ -1,4 +1,4 @@
-from flask import Blueprint, request
+from flask import Blueprint, jsonify, request
 from common import hilbert_pos_to_order
 # import os
 import time
@@ -8,6 +8,18 @@ from common import tabix_query, hilbert_pos_to_order
 
 # Create a Blueprint
 genes_bp = Blueprint('genes_bp', __name__)
+
+_MISSING_GENE_NAMES = {"", "none", "null", "undefined", "nan"}
+
+
+def _clean_gene_name(value):
+    """Normalize placeholder missing gene names from BioMart BED exports to None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in _MISSING_GENE_NAMES:
+        return None
+    return text
 
 
 """
@@ -38,7 +50,7 @@ def get_genes_for_regions(regions):
                 'chromosome': str(g[0]), 
                 'domain_start': int(g[1]),
                 'domain_end': int(g[2]),
-                'name': str(g[3]),
+                'name': _clean_gene_name(g[3]),
                 'stable_ID': str(g[4]),
                 'strand': int(g[5]),
                 'start': int(g[6]),
@@ -65,8 +77,10 @@ Endpoint to collect genes for each segment
 @genes_bp.route("fetch_genes", methods=['POST'])
 def fetch_genes():
 
-    request_info = request.get_json()
-    regions = request_info['regions'] if 'regions' in request_info else None # [{chromosome, order, i}, ...] or [{coordinates}, ...]
+    request_info = request.get_json(silent=True)
+    if not isinstance(request_info, dict) or not isinstance(request_info.get('regions'), list):
+        return jsonify({"error": "Request JSON must include a 'regions' list"}), 400
+    regions = request_info['regions'] # [{chromosome, order, i}, ...] or [{coordinates}, ...]
 
     # collect genes for each segment
     genes = get_genes_for_regions(regions)

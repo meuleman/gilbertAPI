@@ -83,12 +83,11 @@ def tabix_query(query, path):
     Queries a tabix file for provided genomic coordinates (chr:start-end)
     Return all the overlapping hits
     """
-    # Use subprocess with tabix and return hits
-    process = Popen(['tabix', '-f', path, query], stdout=PIPE)
-    
+    # Use subprocess with tabix and return hits; context manager reaps the child process
     hits = []
-    for line in process.stdout:
-        hits.append(str(np.char.decode(line)).strip().split('\t'))
+    with Popen(['tabix', '-f', path, query], stdout=PIPE) as process:
+        for line in process.stdout:
+            hits.append(str(np.char.decode(line)).strip().split('\t'))
     return hits
 
 
