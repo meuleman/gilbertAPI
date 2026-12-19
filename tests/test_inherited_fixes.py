@@ -716,3 +716,192 @@ def test_real_tabix_one_base_boundary_excludes_adjacent_genes_and_restores_enric
     assert [(g["name"], g["in_gene"]) for g in exp_genes[0]] == [("G0", True)]
     assert [(g["name"], g["in_gene"]) for g in exp_genes[1]] == [("GEXPLICIT", True)]
 
+
+def test_preview_filter_combines_filters_and_regions_and_validates_payload(api_env):
+    client = api_env["client"]
+    # Established filter A covers order-7 cells {1, 3}; region set covers {1, 2}.
+    # Their intersection (established background) is {1} ONLY (1 cell).
+    # - New filter C covers {1, 2} -> intersection with {1} is {1} => count 1, frac 1.0
+    # - New filter B covers {2}    -> intersection with {1} is {}  => count 0, frac 0.0
+    #   (Previously elif dropped filter A, falsely reporting B overlaps region cell 2 => count 1!)
+    filters = [{"order": 7, "index": 0, "dataset_name": "A"}]
+    regions = [
+        {"chromosome": "chr1", "order": 7, "i": 1},
+        {"chromosome": "chr1", "order": 7, "i": 2},
+    ]
+
+    for new_ds, expected_count, expected_frac in (("C", 1, 1.0), ("B", 0, 0.0)):
+        applied = json.loads(
+            client.post(
+                "/dataFiltering/data_filtering",
+                json={
+                    "filters": filters + [{"order": 7, "index": 0, "dataset_name": new_ds}],
+                    "regions": regions,
+                },
+            ).data
+        )
+        assert applied["segment_count"] == expected_count
+
+        prev_norm = json.loads(
+            client.post(
+                "/dataFiltering/preview_filter",
+                json={
+                    "filters": filters,
+                    "regions": regions,
+                    "newFilters": [{"dataset_name": new_ds, "index": 0}],
+                    "orders": [7],
+                    "normalize": True,
+                },
+            ).data
+        )
+        prev_raw = json.loads(
+            client.post(
+                "/dataFiltering/preview_filter",
+                json={
+                    "filters": filters,
+                    "regions": regions,
+                    "newFilters": [{"dataset_name": new_ds, "index": 0}],
+                    "orders": [7],
+                    "normalize": False,
+                },
+            ).data
+        )
+        assert prev_raw["previews"][0]["preview"]["7"] == expected_count
+        assert prev_norm["previews"][0]["preview"]["7"] == pytest.approx(expected_frac)
+
+    # Disjoint filter A ({1, 3}) and region ({2}) => empty established background => 0 everywhere
+    empty_prev = json.loads(
+        client.post(
+            "/dataFiltering/preview_filter",
+            json={
+                "filters": filters,
+                "regions": [{"chromosome": "chr1", "order": 7, "i": 2}],
+                "newFilters": [{"dataset_name": "B", "index": 0}],
+                "orders": [7],
+                "normalize": True,
+            },
+        ).data
+    )
+    assert empty_prev["previews"][0]["preview"]["7"] == 0
+
+    # Malformed preview_filter payloads return clean HTTP 400
+    for bad_body in ({}, {"newFilters": "not-a-list"}, {"newFilters": [], "filters": "bad"}, {"newFilters": [], "regions": 123}):
+        resp = client.post("/dataFiltering/preview_filter", json=bad_body)
+        assert resp.status_code == 400, bad_body
+    assert client.post("/dataFiltering/preview_filter", data="not json").status_code == 400
+
+
+def test_gwas_hardening_group_scalar_vlen_bytes_traversal_and_no_path_leak(api_env, tmp_path):
+    client = api_env["client"]
+    gwas = api_env["gwas"]
+    data_dir = api_env["data_dir"]
+
+    # 1) HDF5 traversal / option-injection chromosomes and np.bool_ rejected with 400 / ValueError
+    for bad_chrom in ("/traits", "chr1/sub", "-h", "chr1:10", "chr 1"):
+        resp = client.post(
+            "/gwas/gwas_for_positions",
+            json={"positions": [{"chromosome": bad_chrom, "index": 10}]},
+        )
+        assert resp.status_code == 400, bad_chrom
+    with pytest.raises(ValueError):
+        gwas._validate_position_args("chr1", np.bool_(True))
+
+    # 2) HDF5 Group and 0-D scalar stored under a position key fail cleanly with JSON 500
+    h5_path = os.path.join(data_dir, "gwas/ukbb.94_traits.0.5_pip.h5")
+    with h5py.File(h5_path, "a") as f:
+        f.create_group("chr1:20")
+        f.create_dataset("chr1:21", data=42.0)
+
+    for idx in (20, 21):
+        resp = client.post(
+            "/gwas/gwas_for_positions",
+            json={"positions": [{"chromosome": "chr1", "index": idx}]},
+        )
+        assert resp.status_code == 500
+        assert "error" in json.loads(resp.data)
+
+    # 3) Variable-length bytes traits dataset decodes cleanly without b'...' repr mangling
+    vlen_h5 = tmp_path / "vlen_gwas.h5"
+    with h5py.File(vlen_h5, "w") as f:
+        dt = h5py.vlen_dtype(bytes)
+        ds = f.create_dataset("traits", (2,), dtype=dt)
+        ds[0] = b"Adult height"
+        ds[1] = b"BMI"
+        f["chr1:10"] = np.array([[0.0, 1.0], [0.95, 0.6]])
+    with h5py.File(vlen_h5, "r") as f:
+        names, scores = gwas.fetch_gwas("chr1", 10, h5_file=f)
+        assert names == ["Adult height", "BMI"]
+        assert scores == [0.95, 0.6]
+
+    # 4) Missing HDF5 file returns 500 WITHOUT leaking internal server directory path
+    secret_dir = str(tmp_path / "secret_gwas_mount")
+    with patch.object(gwas, "datadir", secret_dir):
+        resp = client.post(
+            "/gwas/gwas_for_positions",
+            json={"positions": [{"chromosome": "chr1", "index": 10}]},
+        )
+        assert resp.status_code == 500
+        body_text = resp.get_data(as_text=True)
+        assert "secret_gwas_mount" not in body_text
+        assert json.loads(body_text) == {"error": "Failed to read GWAS data store"}
+
+
+def test_adversarial_validation_tabix_csns_threshold_and_empty_universe(api_env, tmp_path):
+    client = api_env["client"]
+    common = api_env["common"]
+    csns = api_env["csns"]
+    geneset_enrichment = api_env["geneset_enrichment"]
+
+    # 1) Option-injection and path-like chromosomes rejected by format_tabix_interval & tabix_query
+    for bad_chrom in ("-h", "--version", "chr1/sub", "chr1:10", "chr 1", ""):
+        with pytest.raises(ValueError):
+            common.format_tabix_interval(bad_chrom, 10, 11)
+    with pytest.raises(ValueError):
+        common.format_tabix_interval("chr1", np.bool_(True), 10)
+    with pytest.raises(common.TabixQueryError):
+        common.tabix_query("-h:1-2", "/nonexistent.bed.gz")
+
+    # 2) validate_p_threshold rejects np.complex128 and np.bool_ with ValueError (not TypeError)
+    for bad_t in (np.complex128(0.05 + 0j), np.bool_(True), np.float64(np.nan), np.float64(np.inf)):
+        with pytest.raises(ValueError):
+            common.validate_p_threshold(bad_t)
+
+    # 3) Empty gene universe (M == 0) returns finite 1.0 p-values, never NaN
+    empty_gs_h5 = tmp_path / "empty_gs.h5"
+    with h5py.File(empty_gs_h5, "w") as f:
+        f["genes"] = np.array([], dtype="S4")
+        f["genesets"] = np.array([b"EMPTY_SET"])
+        f["bin"] = np.zeros((1, 0), dtype=bool)
+    empty_engine = common.GenesetEnrichment(str(empty_gs_h5))
+    p_vals = empty_engine.perform_geneset_hypergeometric_test(["G0"])
+    assert np.all(np.isfinite(p_vals))
+    assert p_vals.tolist() == [1.0]
+
+    # 4) /csns/paths_by_order rejects malformed region entries upfront with JSON 400
+    bad_csn_payloads = [
+        {"regions": ["not-a-dict"]},
+        {"regions": [{"chromosome": "-h", "order": 14, "i": 10}]},
+        {"regions": [{"chromosome": "chr1", "order": 15, "i": 10}]},
+        {"regions": [{"chromosome": "chr1", "order": 14, "i": -1}]},
+        {"regions": [{"chromosome": "chr1", "order": True, "i": 10}]},
+        {"regions": [{"chromosome": "chr1", "order": 14, "i": 10, "top_positions": [-1]}]},
+    ]
+    with patch.object(csns, "tabix_query") as mock_tabix:
+        for body in bad_csn_payloads:
+            resp = client.post("/csns/paths_by_order", json=body)
+            assert resp.status_code == 400, body
+            assert resp.is_json
+            assert "error" in resp.get_json()
+        assert mock_tabix.call_count == 0
+
+    # 5) geneset_enrichment unexpected 500 does not leak raw internal paths
+    with patch.object(
+        geneset_enrichment.geneset_engine,
+        "perform_geneset_hypergeometric_test",
+        side_effect=RuntimeError("failed reading /secret/internal/genesets.h5"),
+    ):
+        resp = client.post("/genesetEnrichment/geneset_enrichment", json={"genes": ["G0"]})
+        assert resp.status_code == 500
+        assert "/secret/internal" not in resp.get_data(as_text=True)
+
+

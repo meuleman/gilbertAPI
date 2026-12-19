@@ -58,8 +58,8 @@ def geneset_enrichment():
         )
         return json.dumps(return_list, allow_nan=False)
 
-    except Exception as e:
-        return json.dumps({"error": str(e)}, allow_nan=False), 500
+    except Exception:
+        return json.dumps({"error": "Internal server error"}, allow_nan=False), 500
 
 
 @geneset_enrichment_bp.route("geneset_to_genes", methods=['POST'])
@@ -88,5 +88,5 @@ def geneset_to_genes():
     except ValueError as e:
         return json.dumps({"error": str(e)}, allow_nan=False), 404
     
-    except Exception as e:
-        return json.dumps({"error": str(e)}, allow_nan=False), 500
+    except Exception:
+        return json.dumps({"error": "Internal server error"}, allow_nan=False), 500

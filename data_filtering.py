@@ -227,7 +227,16 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
     established_start = time.time()
     set_region_order = None
 
-    if len(regions) > 0:  # if no regions in place, skip
+    if len(regions) > 0 and len(filters) > 0:
+        print("Defining background regions through provided filters and region set", flush=True)
+        set_chromosome_indices = filter_region(
+            get_filtered_indices_scores(filters, force_h5=False), regions
+        )
+        set_chromosomes = np.array(list(set_chromosome_indices.keys()))
+        set_indices = [set_chromosome_indices[chromosome]['indices'] for chromosome in set_chromosomes]
+        set_region_order = set_chromosome_indices[set_chromosomes[0]]['order'] if len(set_chromosomes) > 0 else None
+
+    elif len(regions) > 0:  # if no filters in place, use region set directly
         print("Defining background regions through provided region set", flush=True)
         set_chromosome_indices = regions_to_chrm_groups(regions)
         # find the chromosomes for set regions
@@ -237,7 +246,7 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
         # order resolution for the set regions
         set_region_order = set_chromosome_indices[set_chromosomes[0]]['order'] if len(set_chromosomes) > 0 else None
 
-    elif len(filters) > 0:  # if no filters in place, skip
+    elif len(filters) > 0:  # if no regions in place, use established filters
         print("Defining background regions through filters", flush=True)
         set_chromosome_indices = get_filtered_indices_scores(filters, force_h5=False)
         # find the chromosomes set filters have regions for
@@ -499,10 +508,19 @@ Endpoint for previewing the number of segments a filter would provide at each or
 """
 @data_filtering_bp.route("preview_filter", methods=['POST'])
 def preview_filter():
-    request_info = request.get_json()
-    
-    filters = request_info.get('filters') or [] # [{order, index, dataset_name}, ...]
-    regions = request_info.get('regions') or [] # [{chromosome, order, i}, ...]
+    request_info = request.get_json(silent=True)
+    if not isinstance(request_info, dict) or not isinstance(request_info.get('newFilters'), list):
+        return json.dumps({"error": "Request JSON must include a 'newFilters' list"}, allow_nan=False), 400
+
+    raw_filters = request_info.get('filters')
+    raw_regions = request_info.get('regions')
+    if raw_filters is not None and not isinstance(raw_filters, list):
+        return json.dumps({"error": "Parameter 'filters' must be a list"}, allow_nan=False), 400
+    if raw_regions is not None and not isinstance(raw_regions, list):
+        return json.dumps({"error": "Parameter 'regions' must be a list"}, allow_nan=False), 400
+
+    filters = raw_filters or [] # [{order, index, dataset_name}, ...]
+    regions = raw_regions or [] # [{chromosome, order, i}, ...]
     new_filters = request_info['newFilters']  # [{dataset_name, index}, ...]
     orders = request_info['orders'] if 'orders' in request_info else range(4, 15)  # [4, 5, 6, ...]
     normalize = request_info['normalize'] if 'normalize' in request_info else True
@@ -512,5 +530,5 @@ def preview_filter():
     previews = get_factor_filter_previews(filters, regions, new_filters, orders, normalize)
     print("total time to find overlap of all factors", time.time() - preview_start, flush=True)
 
-    return_object = json.dumps({"previews": previews})
+    return_object = json.dumps({"previews": previews}, allow_nan=False)
     return return_object

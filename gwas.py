@@ -7,6 +7,7 @@ from flask import Blueprint, request
 import h5py
 import numpy as np
 import requests
+from common import _CHROMOSOME_RE
 from constants import gwas_dir as datadir
 
 # Create a Blueprint
@@ -24,9 +25,9 @@ def _open_gwas_h5(h5_file=None):
 
 
 def _validate_position_args(chromosome, position):
-    if not isinstance(chromosome, str) or not chromosome.strip():
-        raise ValueError("Invalid chromosome: must be a non-empty string")
-    if isinstance(position, bool) or not isinstance(position, (int, np.integer)):
+    if not isinstance(chromosome, str) or not _CHROMOSOME_RE.match(chromosome.strip()):
+        raise ValueError("Invalid chromosome: must be a valid chromosome name")
+    if isinstance(position, (bool, np.bool_)) or not isinstance(position, (int, np.integer)):
         raise ValueError("Invalid position index: must be a non-negative integer")
     pos_int = int(position)
     if pos_int < 0:
@@ -46,11 +47,12 @@ def fetch_gwas(chromosome, position, h5_file=None):
         except KeyError:
             return [], []
 
-        data = dataset[:]
-        if data.ndim != 2 or data.shape[0] < 2:
+        if not isinstance(dataset, h5py.Dataset) or dataset.ndim != 2 or dataset.shape[0] < 2:
             raise CorruptedGWASDataError(
                 f"Malformed GWAS record for {dataset_name}: expected 2D array with at least 2 rows"
             )
+
+        data = dataset[:]
 
         if data.shape[1] == 0:
             return [], []
@@ -88,6 +90,8 @@ def fetch_gwas(chromosome, position, h5_file=None):
         if 'traits' not in f:
             raise CorruptedGWASDataError("GWAS HDF5 store is missing 'traits' metadata dataset")
         traits_dataset = f['traits']
+        if not isinstance(traits_dataset, h5py.Dataset) or traits_dataset.ndim != 1:
+            raise CorruptedGWASDataError("GWAS HDF5 store 'traits' metadata must be a 1D dataset")
         num_traits = len(traits_dataset)
         if np.any((trait_indices < 0) | (trait_indices >= num_traits)):
             raise IndexError(
@@ -95,8 +99,12 @@ def fetch_gwas(chromosome, position, h5_file=None):
             )
 
         unique_trait_indices = np.unique(trait_indices)
-        # collect trait names
-        unique_trait_names = traits_dataset[unique_trait_indices].astype(str)
+        # collect trait names (decode fixed-width and variable-length byte strings cleanly)
+        raw_trait_names = traits_dataset[unique_trait_indices]
+        unique_trait_names = [
+            t.decode("utf-8", errors="replace") if isinstance(t, (bytes, np.bytes_)) else str(t)
+            for t in raw_trait_names
+        ]
         index2trait = {i: t for i, t in zip(unique_trait_indices, unique_trait_names)}
         trait_names = list(map(index2trait.get, trait_indices))
 
@@ -144,8 +152,8 @@ def gwas_for_positions():
                     )
         except (CorruptedGWASDataError, IndexError) as exc:
             return json.dumps({"error": str(exc)}, allow_nan=False), 500
-        except OSError as exc:
-            return json.dumps({"error": f"Failed to read GWAS data store: {exc}"}, allow_nan=False), 500
+        except OSError:
+            return json.dumps({"error": "Failed to read GWAS data store"}, allow_nan=False), 500
 
     print(return_object)
     print(f"Time taken to fetch gwas data for {len(positions)} positions: ", time.time() - t)

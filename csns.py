@@ -7,6 +7,7 @@ import time
 from common import (
     DEFAULT_THRESHOLD,
     TabixQueryError,
+    _CHROMOSOME_RE,
     hilbert_pos_to_order,
     tabix_query,
     filter_valid_gene_names,
@@ -287,7 +288,33 @@ def generate_partial_path_return(regions, regions_factors, regions_scores, genes
     if geneset_data is not None:
         return_object["genesets"] = geneset_data
 
-    return json.dumps(return_object)
+    return json.dumps(return_object, allow_nan=False)
+
+
+def _validate_region_entries(regions):
+    """Validate region dicts for /csns/paths_by_order before HDF5 or tabix access."""
+    for idx, region in enumerate(regions):
+        if not isinstance(region, dict):
+            raise ValueError(f"Region at index {idx} must be an object")
+        chrm = region.get('chromosome')
+        if not isinstance(chrm, str) or not _CHROMOSOME_RE.match(chrm.strip()):
+            raise ValueError(f"Region at index {idx} has invalid 'chromosome'")
+        order = region.get('order')
+        if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)):
+            raise ValueError(f"Region at index {idx} has invalid 'order'")
+        order_i = int(order)
+        if order_i < 0 or order_i > 14:
+            raise ValueError(f"Region at index {idx} has out-of-range 'order'")
+        pos_i = region.get('i')
+        if isinstance(pos_i, (bool, np.bool_)) or not isinstance(pos_i, (int, np.integer)) or int(pos_i) < 0:
+            raise ValueError(f"Region at index {idx} has invalid 'i'")
+        if 'top_positions' in region:
+            top_positions = region['top_positions']
+            if not isinstance(top_positions, (list, tuple, np.ndarray)):
+                raise ValueError(f"Region at index {idx} has invalid 'top_positions'")
+            for pos in top_positions:
+                if isinstance(pos, (bool, np.bool_)) or not isinstance(pos, (int, np.integer)) or int(pos) < 0:
+                    raise ValueError(f"Region at index {idx} has invalid entry in 'top_positions'")
 
 
 def _extract_region_gene_names(region_genes):
@@ -314,11 +341,16 @@ def paths_by_order():
         return jsonify({"error": "Request JSON must include a 'regions' list"}), 400
 
     regions = request_info['regions']  # [{chromosome, order, i}, ...]
+    try:
+        _validate_region_entries(regions)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     if "threshold" in request_info:
         try:
             threshold = validate_p_threshold(request_info["threshold"])
         except ValueError as exc:
-            return json.dumps({"error": str(exc)}, allow_nan=False), 400
+            return jsonify({"error": str(exc)}), 400
     else:
         threshold = DEFAULT_THRESHOLD  # default geneset p-value threshold is 0.05
     membership = str(request_info.get("membership", "False")).lower() == "true"  # default geneset membership is False, convert to boolean
@@ -331,6 +363,8 @@ def paths_by_order():
     # get genes for each region
     try:
         regions = collect_genes_for_regions(regions)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     except TabixQueryError:
         return jsonify({"error": "Gene annotation query failed"}), 503
 

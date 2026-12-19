@@ -1,16 +1,24 @@
 from flask import Blueprint, jsonify, request
+import numpy as np
 import re
 import time
 import json
 from constants import full_gene_path
-from common import TabixQueryError, tabix_query, hilbert_pos_to_order, format_tabix_interval
+from common import (
+    TabixQueryError,
+    _CHROMOSOME_RE,
+    _PLACEHOLDER_GENE_NAMES,
+    format_tabix_interval,
+    hilbert_pos_to_order,
+    tabix_query,
+)
 
 # Create a Blueprint
 genes_bp = Blueprint('genes_bp', __name__)
 
-_MISSING_GENE_NAMES = {"", "none", "null", "undefined", "nan"}
-_COORDS_RE = re.compile(r"^([^:\s]+):(\d+)-(\d+)$")
-_CHROM_RE = re.compile(r"^[^:\s-]+$")
+_MISSING_GENE_NAMES = _PLACEHOLDER_GENE_NAMES | {""}
+_COORDS_RE = re.compile(r"^([^:\s/-][^:\s/]*):(\d+)-(\d+)$")
+_CHROM_RE = _CHROMOSOME_RE
 
 
 def _clean_gene_name(value):
@@ -24,10 +32,10 @@ def _clean_gene_name(value):
 
 
 def _parse_int_field(value, field_name, idx):
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"Region at index {idx} has invalid '{field_name}'")
-    if isinstance(value, int):
-        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
     if isinstance(value, str):
         text = value.strip()
         if text and (text.isdigit() or (text[0] == "-" and text[1:].isdigit())):

@@ -1,6 +1,7 @@
 import h5py
 import math
 import numpy as np
+import re
 import threading
 import time
 from scipy.stats import hypergeom
@@ -10,6 +11,7 @@ DEFAULT_THRESHOLD = 0.05
 NUM_ORDERS = 11
 TABIX_BIN = 'tabix'
 _PLACEHOLDER_GENE_NAMES = frozenset({"none", "null", "undefined", "nan"})
+_CHROMOSOME_RE = re.compile(r"^[^:\s/-][^:\s/]*$")
 
 
 class TabixQueryError(RuntimeError):
@@ -42,11 +44,11 @@ def format_tabix_interval(chromosome, start, end):
     Convert a 0-based half-open genomic interval [start, end) to a
     1-based inclusive tabix BED query string 'chr:start+1-end'.
     """
-    if not isinstance(chromosome, str) or not chromosome.strip():
+    if not isinstance(chromosome, str) or not _CHROMOSOME_RE.match(chromosome.strip()):
         raise ValueError("Invalid chromosome for tabix query")
     if (
-        isinstance(start, bool)
-        or isinstance(end, bool)
+        isinstance(start, (bool, np.bool_))
+        or isinstance(end, (bool, np.bool_))
         or not isinstance(start, (int, np.integer))
         or not isinstance(end, (int, np.integer))
     ):
@@ -64,7 +66,9 @@ def format_tabix_interval(chromosome, start, end):
 
 def validate_p_threshold(threshold):
     """Validate a p-value threshold as a finite real number in (0, 1]."""
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float, np.number)):
+    if isinstance(threshold, (bool, np.bool_)) or not isinstance(
+        threshold, (int, float, np.integer, np.floating)
+    ):
         raise ValueError("Parameter 'threshold' must be a finite number in (0, 1]")
     val = float(threshold)
     if not math.isfinite(val) or val <= 0.0 or val > 1.0:
@@ -158,6 +162,8 @@ def tabix_query(query, path):
     Raises TabixQueryError if tabix cannot be executed or exits with a
     non-zero status, discarding any partial stdout rows.
     """
+    if not isinstance(query, str) or not query.strip() or query.lstrip().startswith('-'):
+        raise TabixQueryError("Invalid tabix query")
     hits = []
     stderr_chunks = []
 
@@ -214,6 +220,7 @@ def tabix_query(query, path):
 class GenesetEnrichment:
     def __init__(self, geneset_file_path):
         self.gsXgene, self.genes, self.genesets = self._load_data(geneset_file_path)
+        self._gene_universe = frozenset(self.genes.tolist())
         
     def _load_data(self, file_path):
         """
@@ -238,7 +245,9 @@ class GenesetEnrichment:
         # filter out empty/null/placeholder names and intersect with the tested universe
         # before deduplicating so out-of-universe symbols do not inflate sample size N
         valid_genes = filter_valid_gene_names(genes_for_test)
-        gene_universe = set(self.genes.tolist())
+        gene_universe = getattr(self, "_gene_universe", None)
+        if gene_universe is None:
+            gene_universe = frozenset(self.genes.tolist())
         tested_genes = np.array(
             sorted(gene_universe.intersection(valid_genes)),
             dtype=self.genes.dtype,
@@ -254,6 +263,8 @@ class GenesetEnrichment:
         if membership:
             # find the genesets in which genes have membership
             p = k > 0
+        elif M == 0:
+            p = np.ones(len(self.genesets), dtype=float)
         else:
             # Perform the hypergeometric test
             p = hypergeom.sf(k-1, M, n, N)
