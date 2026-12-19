@@ -1,11 +1,22 @@
 import h5py
 import numpy as np
+import threading
 import time
 from scipy.stats import hypergeom
 from subprocess import Popen, PIPE
 
 DEFAULT_THRESHOLD = 0.05
 NUM_ORDERS = 11
+TABIX_BIN = 'tabix'
+
+
+class TabixQueryError(RuntimeError):
+    """Raised when a tabix subprocess fails or cannot be executed."""
+
+    def __init__(self, message, returncode=None, stderr=None):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
 
 # index functions
 def fetch_indices_scores(
@@ -77,17 +88,73 @@ def hilbert_pos_to_order(pos, frm, to):
     return np.floor(pos / pow(4.0, frm - to)).astype(int)
 
 
+def _decode_tabix_line(line):
+    if isinstance(line, bytes):
+        text = line.decode('utf-8', errors='replace')
+    else:
+        text = str(line)
+    return text.rstrip('\r\n').split('\t')
+
+
 # query tabix files
 def tabix_query(query, path):
     """
     Queries a tabix file for provided genomic coordinates (chr:start-end)
-    Return all the overlapping hits
+    Return all the overlapping hits.
+
+    Raises TabixQueryError if tabix cannot be executed or exits with a
+    non-zero status, discarding any partial stdout rows.
     """
-    # Use subprocess with tabix and return hits; context manager reaps the child process
     hits = []
-    with Popen(['tabix', '-f', path, query], stdout=PIPE) as process:
-        for line in process.stdout:
-            hits.append(str(np.char.decode(line)).strip().split('\t'))
+    stderr_chunks = []
+
+    def _drain_stderr(stream, limit=4096):
+        if stream is None:
+            return
+        captured = 0
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if captured < limit:
+                    keep = chunk[:limit - captured]
+                    stderr_chunks.append(keep)
+                    captured += len(keep)
+        except Exception:
+            pass
+
+    try:
+        with Popen([TABIX_BIN, '-f', str(path), query], stdout=PIPE, stderr=PIPE) as process:
+            stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                args=(process.stderr,),
+                daemon=True,
+            )
+            stderr_thread.start()
+            try:
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        hits.append(_decode_tabix_line(line))
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+                stderr_thread.join()
+    except OSError as exc:
+        raise TabixQueryError("tabix execution failed") from exc
+
+    if process.returncode != 0:
+        raw_stderr = b"".join(
+            chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8", errors="replace")
+            for chunk in stderr_chunks
+        )
+        stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
+        raise TabixQueryError(
+            f"tabix exited with status {process.returncode}",
+            returncode=process.returncode,
+            stderr=stderr_text,
+        )
+
     return hits
 
 

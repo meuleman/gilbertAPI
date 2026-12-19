@@ -1,10 +1,10 @@
-from flask import Blueprint, request
+from flask import Blueprint, jsonify, request
 import numpy as np
 import json
 import h5py
 import os
 import time
-from common import hilbert_pos_to_order, tabix_query
+from common import TabixQueryError, hilbert_pos_to_order, tabix_query
 from constants import full_gene_path, partial_csn_dir, geneset_enrichment
 
 # Create a Blueprint
@@ -186,7 +186,7 @@ def get_genes(chrm, start, end):
             'strand': int(g[5]),
             'start': int(g[6]),
             'end': int(g[7]),
-            'description': str(g[10]),
+            'description': str(g[10]) if len(g) > 10 else '',
             'in_gene': bool(
                 ((start <= int(g[6])) & (end > int(g[6]))) |
                 ((start < int(g[7])) & (end >= int(g[7]))) |
@@ -284,8 +284,10 @@ def paths_by_order():
     """
     Endpoint for collecting partial paths for a list of regions
     """
-    request_info = request.get_json()
-    
+    request_info = request.get_json(silent=True)
+    if not isinstance(request_info, dict) or not isinstance(request_info.get('regions'), list):
+        return jsonify({"error": "Request JSON must include a 'regions' list"}), 400
+
     regions = request_info['regions']  # [{chromosome, order, i}, ...]
     threshold = request_info.get("threshold", 0.05)  # default geneset p-value threshold is 0.05
     membership = str(request_info.get("membership", "False")).lower() == "true"  # default geneset membership is False, convert to boolean
@@ -296,7 +298,10 @@ def paths_by_order():
     regions_scores = collect_partial_paths_and_scores(regions, datatype='score')
 
     # get genes for each region
-    regions = collect_genes_for_regions(regions)
+    try:
+        regions = collect_genes_for_regions(regions)
+    except TabixQueryError:
+        return jsonify({"error": "Gene annotation query failed"}), 503
 
     if membership:
         # collect geneset membership for each region independently
