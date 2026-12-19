@@ -1,5 +1,6 @@
 from flask import Flask, request, abort, Response
 from flask_cors import CORS
+import os
 import sys
 from git import Repo
 
@@ -59,4 +60,4 @@ app.register_blueprint(pubmed_summary_bp, url_prefix='/pubmedSummary') # Registe
 # app.register_blueprint(umap_bp, url_prefix='/umap') # Register the Blueprint at /umap
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0')
+    app.run(host=os.getenv('HOST') or '127.0.0.1')

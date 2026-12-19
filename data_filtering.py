@@ -227,7 +227,16 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
     established_start = time.time()
     set_region_order = None
 
-    if len(regions) > 0:  # if no regions in place, skip
+    if len(regions) > 0 and len(filters) > 0:
+        print("Defining background regions through provided filters and region set", flush=True)
+        set_chromosome_indices = filter_region(
+            get_filtered_indices_scores(filters, force_h5=False), regions
+        )
+        set_chromosomes = np.array(list(set_chromosome_indices.keys()))
+        set_indices = [set_chromosome_indices[chromosome]['indices'] for chromosome in set_chromosomes]
+        set_region_order = set_chromosome_indices[set_chromosomes[0]]['order'] if len(set_chromosomes) > 0 else None
+
+    elif len(regions) > 0:  # if no filters in place, use region set directly
         print("Defining background regions through provided region set", flush=True)
         set_chromosome_indices = regions_to_chrm_groups(regions)
         # find the chromosomes for set regions
@@ -237,7 +246,7 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
         # order resolution for the set regions
         set_region_order = set_chromosome_indices[set_chromosomes[0]]['order'] if len(set_chromosomes) > 0 else None
 
-    elif len(filters) > 0:  # if no filters in place, skip
+    elif len(filters) > 0:  # if no regions in place, use established filters
         print("Defining background regions through filters", flush=True)
         set_chromosome_indices = get_filtered_indices_scores(filters, force_h5=False)
         # find the chromosomes set filters have regions for
@@ -248,6 +257,8 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
         set_region_order = set_chromosome_indices[set_chromosomes[0]]['order'] if len(set_chromosomes) > 0 else None
     
     print(f"Time to get established regions: {time.time() - established_start}", flush=True)
+
+    has_established_background = len(regions) > 0 or len(filters) > 0
 
     # loop through each new filter and find overlap at each order
     previews = []
@@ -263,13 +274,13 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
             # find the chromosomes new filter has regions for
             preview_chromosomes = np.array(list(preview_chromosome_indices.keys()))
 
-            # for order, find the common chromosomes for set regions and new filters
-            commom_chromosomes = set_chromosomes[np.isin(set_chromosomes, preview_chromosomes)] if len(regions) > 0 else preview_chromosomes
+            # for order, find the common chromosomes for established background and new filter
+            common_chromosomes = set_chromosomes[np.isin(set_chromosomes, preview_chromosomes)] if has_established_background else preview_chromosomes
 
             # group indices between filters by chromosome and find intersection counts
             common_indices = []
-            for chromosome in commom_chromosomes:
-                if len(regions) > 0:  # find intersection if there are set regions
+            for chromosome in common_chromosomes:
+                if has_established_background:  # find intersection against established regions/filters
                     chromosome_group = [set_chromosome_indices[chromosome], preview_chromosome_indices[chromosome]]
                     chromosome_intersection = find_intersection(chromosome_group)
                     common_indices.append(chromosome_intersection['indices'])
@@ -277,26 +288,27 @@ def get_factor_filter_previews(filters, regions, new_filters, orders=range(4, 15
                     common_indices.append(preview_chromosome_indices[chromosome]['indices'])
                 
             # convert common indices to the preview order
-            max_common_order = max(set_region_order, order) if set_region_order != None else order
+            max_common_order = max(set_region_order, order) if set_region_order is not None else order
             unique_order_common_indices = [
                 np.unique(hilbert_pos_to_order(indices, max_common_order, order)) for indices in common_indices
             ]
             common_count = sum([len(indices) for indices in unique_order_common_indices])
             
-            if len(regions) > 0:
-                # find number of unique indices from set regions at order
-                unique_order_set_indices = [
-                    np.unique(hilbert_pos_to_order(indices, set_region_order, order)) for indices in set_indices
-                ]
-                set_count = sum([len(indices) for indices in unique_order_set_indices])
-                # if the order for set regions is < the preview order, we need to adjust our count
-                if set_region_order != None:
+            if has_established_background:
+                if set_region_order is not None:
+                    # find number of unique indices from established background at order
+                    unique_order_set_indices = [
+                        np.unique(hilbert_pos_to_order(indices, set_region_order, order)) for indices in set_indices
+                    ]
+                    set_count = sum([len(indices) for indices in unique_order_set_indices])
+                    # if the order for established background is < the preview order, adjust count
                     if set_region_order < max_common_order:
                         set_count = set_count * (4 ** (max_common_order - set_region_order))
-                
-            
-            # if no set regions use full genome size as background, otherwise use regions
-            bg_count = set_count if len(regions) > 0 else ORDER_SEGMENT_COUNTS[order]
+                else:
+                    set_count = 0
+
+            # if no established background use full genome size, otherwise use established background
+            bg_count = set_count if has_established_background else ORDER_SEGMENT_COUNTS[order]
             # print("ORDER", order, "COUNT", common_count, "BG", bg_count)
             if normalize:
                 preview[order] = common_count / bg_count if bg_count > 0 else 0
@@ -496,10 +508,19 @@ Endpoint for previewing the number of segments a filter would provide at each or
 """
 @data_filtering_bp.route("preview_filter", methods=['POST'])
 def preview_filter():
-    request_info = request.get_json()
-    
-    filters = request_info['filters'] if 'filters' in request_info else [] # [{order, index, dataset_name}, ...]
-    regions = request_info['regions'] if 'regions' in request_info else [] # [{chromosome, order, i}, ...]
+    request_info = request.get_json(silent=True)
+    if not isinstance(request_info, dict) or not isinstance(request_info.get('newFilters'), list):
+        return json.dumps({"error": "Request JSON must include a 'newFilters' list"}, allow_nan=False), 400
+
+    raw_filters = request_info.get('filters')
+    raw_regions = request_info.get('regions')
+    if raw_filters is not None and not isinstance(raw_filters, list):
+        return json.dumps({"error": "Parameter 'filters' must be a list"}, allow_nan=False), 400
+    if raw_regions is not None and not isinstance(raw_regions, list):
+        return json.dumps({"error": "Parameter 'regions' must be a list"}, allow_nan=False), 400
+
+    filters = raw_filters or [] # [{order, index, dataset_name}, ...]
+    regions = raw_regions or [] # [{chromosome, order, i}, ...]
     new_filters = request_info['newFilters']  # [{dataset_name, index}, ...]
     orders = request_info['orders'] if 'orders' in request_info else range(4, 15)  # [4, 5, 6, ...]
     normalize = request_info['normalize'] if 'normalize' in request_info else True
@@ -509,5 +530,5 @@ def preview_filter():
     previews = get_factor_filter_previews(filters, regions, new_filters, orders, normalize)
     print("total time to find overlap of all factors", time.time() - preview_start, flush=True)
 
-    return_object = json.dumps({"previews": previews})
+    return_object = json.dumps({"previews": previews}, allow_nan=False)
     return return_object

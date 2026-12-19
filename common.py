@@ -1,5 +1,7 @@
 import h5py
+import math
 import numpy as np
+import re
 import threading
 import time
 from scipy.stats import hypergeom
@@ -8,6 +10,8 @@ from subprocess import Popen, PIPE
 DEFAULT_THRESHOLD = 0.05
 NUM_ORDERS = 11
 TABIX_BIN = 'tabix'
+_PLACEHOLDER_GENE_NAMES = frozenset({"none", "null", "undefined", "nan"})
+_CHROMOSOME_RE = re.compile(r"^[^:\s/-][^:\s/]*$")
 
 
 class TabixQueryError(RuntimeError):
@@ -17,6 +21,59 @@ class TabixQueryError(RuntimeError):
         super().__init__(message)
         self.returncode = returncode
         self.stderr = stderr
+
+
+def filter_valid_gene_names(genes):
+    """
+    Returns trimmed gene names excluding None, non-strings, empty strings,
+    and placeholder values such as 'None' or 'null'.
+    """
+    if genes is None:
+        return []
+    valid = []
+    for gene in genes:
+        if isinstance(gene, str):
+            stripped = gene.strip()
+            if stripped and stripped.lower() not in _PLACEHOLDER_GENE_NAMES:
+                valid.append(stripped)
+    return valid
+
+
+def format_tabix_interval(chromosome, start, end):
+    """
+    Convert a 0-based half-open genomic interval [start, end) to a
+    1-based inclusive tabix BED query string 'chr:start+1-end'.
+    """
+    if not isinstance(chromosome, str) or not _CHROMOSOME_RE.match(chromosome.strip()):
+        raise ValueError("Invalid chromosome for tabix query")
+    if (
+        isinstance(start, (bool, np.bool_))
+        or isinstance(end, (bool, np.bool_))
+        or not isinstance(start, (int, np.integer))
+        or not isinstance(end, (int, np.integer))
+    ):
+        raise ValueError("Interval start and end must be integers")
+    start_i = int(start)
+    end_i = int(end)
+    if start_i < 0:
+        raise ValueError(f"Interval start must be non-negative (got {start_i})")
+    if end_i <= start_i:
+        raise ValueError(
+            f"Half-open interval end must be greater than start (got [{start_i}, {end_i}))"
+        )
+    return f"{chromosome.strip()}:{start_i + 1}-{end_i}"
+
+
+def validate_p_threshold(threshold):
+    """Validate a p-value threshold as a finite real number in (0, 1]."""
+    if isinstance(threshold, (bool, np.bool_)) or not isinstance(
+        threshold, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError("Parameter 'threshold' must be a finite number in (0, 1]")
+    val = float(threshold)
+    if not math.isfinite(val) or val <= 0.0 or val > 1.0:
+        raise ValueError("Parameter 'threshold' must be a finite number in (0, 1]")
+    return val
 
 # index functions
 def fetch_indices_scores(
@@ -34,7 +91,7 @@ def fetch_indices_scores(
     with h5py.File(file_path, 'r') as f:
         try:
             indices_scores = f[filter_key][:]
-        except:
+        except KeyError:
             indices_scores = np.array([], dtype="int32")
     return indices_scores
 
@@ -105,6 +162,8 @@ def tabix_query(query, path):
     Raises TabixQueryError if tabix cannot be executed or exits with a
     non-zero status, discarding any partial stdout rows.
     """
+    if not isinstance(query, str) or not query.strip() or query.lstrip().startswith('-'):
+        raise TabixQueryError("Invalid tabix query")
     hits = []
     stderr_chunks = []
 
@@ -161,6 +220,7 @@ def tabix_query(query, path):
 class GenesetEnrichment:
     def __init__(self, geneset_file_path):
         self.gsXgene, self.genes, self.genesets = self._load_data(geneset_file_path)
+        self._gene_universe = frozenset(self.genes.tolist())
         
     def _load_data(self, file_path):
         """
@@ -182,19 +242,29 @@ class GenesetEnrichment:
         """
         start = time.time()
 
-        # take the unique genes (in case neighboring regions point to the same gene)
-        genes_for_test = np.unique(genes_for_test)
+        # filter out empty/null/placeholder names and intersect with the tested universe
+        # before deduplicating so out-of-universe symbols do not inflate sample size N
+        valid_genes = filter_valid_gene_names(genes_for_test)
+        gene_universe = getattr(self, "_gene_universe", None)
+        if gene_universe is None:
+            gene_universe = frozenset(self.genes.tolist())
+        tested_genes = np.array(
+            sorted(gene_universe.intersection(valid_genes)),
+            dtype=self.genes.dtype,
+        )
 
         # perform hypergeometric test for each geneset
         M = len(self.genes)  # total number of genes
-        N = len(genes_for_test)  # number of provided genes to test geneset enrichment with
+        N = len(tested_genes)  # number of provided genes in the tested universe
         n = np.count_nonzero(self.gsXgene, axis=1)  # number of genes in each geneset
-        k = np.count_nonzero(self.gsXgene[:, np.isin(self.genes, genes_for_test)], axis=1)  # number of the provided genes in each geneset
+        k = np.count_nonzero(self.gsXgene[:, np.isin(self.genes, tested_genes)], axis=1)  # number of the provided genes in each geneset
 
         
         if membership:
             # find the genesets in which genes have membership
             p = k > 0
+        elif M == 0:
+            p = np.ones(len(self.genesets), dtype=float)
         else:
             # Perform the hypergeometric test
             p = hypergeom.sf(k-1, M, n, N)
@@ -210,6 +280,7 @@ class GenesetEnrichment:
         Sorts the p-values and genesets and returns a list of genesets with p-values less than threshold
         """
         start = time.time()
+        threshold_val = validate_p_threshold(threshold)
 
         # sort by p-value (or membership)
         sort_order = np.argsort(p)
@@ -231,7 +302,7 @@ class GenesetEnrichment:
                     "geneset": gs, 
                     "p": float(p), 
                     "genes": self.genes[self.gsXgene[i]].tolist()
-                } for gs, p, i in zip(genesets_sorted, p_sorted, sort_order) if p < threshold
+                } for gs, p, i in zip(genesets_sorted, p_sorted, sort_order) if p < threshold_val
             ]
 
         print(f"Time to generate geneset return data: {time.time() - start}", flush=True)

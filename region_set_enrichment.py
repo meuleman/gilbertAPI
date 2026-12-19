@@ -1,3 +1,4 @@
+import contextlib
 from flask import Blueprint, request
 from common import hilbert_pos_to_order
 import numpy as np
@@ -13,84 +14,91 @@ from constants import order_independent_filtering_path, CHR_SIZES_UCSC, precalcu
 region_set_enrichment_bp = Blueprint('region_set_enrichment_bp', __name__)
 
 
-def load_slice_coverage(chrm, start, end):
+def _open_enrichment_h5(h5_file=None):
+    if h5_file is not None:
+        return contextlib.nullcontext(h5_file)
+    return h5py.File(order_independent_filtering_path, 'r')
+
+
+def load_slice_coverage(chrm, start, end, h5_file=None):
     """
     Loads slice of coverage arrays for given region
     """
-    with h5py.File(order_independent_filtering_path, 'r') as f:
+    with _open_enrichment_h5(h5_file) as f:
         coverage = f[chrm][start:end]
 
     return np.sum(coverage, axis=0)
 
 
-def load_all_factors():
+def load_all_factors(h5_file=None):
     """
     Loads array of factors (in order of the coverage columns)
     """
-    with h5py.File(order_independent_filtering_path, 'r') as f:
+    with _open_enrichment_h5(h5_file) as f:
         factors = np.char.decode(f['factors'][:])
     return factors
 
 
-def load_gw_coverage():
+def load_gw_coverage(h5_file=None):
     """
     Loads all coverage arrays for a given region
     """
-    with h5py.File(order_independent_filtering_path, 'r') as f:
+    with _open_enrichment_h5(h5_file) as f:
         coverage = f['coverage'][:]
     return coverage
 
 
-def load_precalculated_factor_coverage(chrm, order, i):
+def load_precalculated_factor_coverage(chrm, order, i, h5_file=None):
     """
     Load coverage counts for each factor for segment at order. Each row contains
     the counts for a full segment at the given order.
     """
-    with h5py.File(order_independent_filtering_path, 'r') as f:
+    with _open_enrichment_h5(h5_file) as f:
         coverage = f[f"{chrm}.{order}.counts"][i]
     return coverage
 
 
-def get_region_set_factor_enrichments(regions, allow_precalculated=True, membership=False):
+def get_region_set_factor_enrichments(regions, allow_precalculated=True, membership=False, h5_file=None):
     """
     Calculates the enrichment of bp coverage for each factor within a region set. Returns 
     the log2 of the observed over expected coverage for each factor.
     """
     start = time.time()
-    # load the genome-wide coverage of each factor
-    gw_factor_coverage = load_gw_coverage()
+    with _open_enrichment_h5(h5_file) as f:
+        # load the genome-wide coverage of each factor
+        gw_factor_coverage = load_gw_coverage(h5_file=f)
 
-    # for each region in region set, determine coverage of each factor
-    if membership:
-        region_membership = np.zeros((len(gw_factor_coverage), len(regions)), dtype=bool)
-    else:
-        region_coverage = 0
-        factor_coverage = np.zeros(len(gw_factor_coverage))
-        segment_bin_count = np.zeros(len(gw_factor_coverage), dtype=int)
-
-    for i, r in enumerate(regions):
-        r_chrm = r['chromosome']
-        r_order = r["order"]
-        r_i = r["i"]
-        r_start = hilbert_pos_to_order(r_i, r_order, 14)
-        # cap to end of chromosome for proper normalization
-        r_end = min(hilbert_pos_to_order(r_i + 1, r_order, 14), CHR_SIZES_UCSC[r_chrm])
-
-        # collect coverage for each factor within region
-        if r_order not in precalculated_orders or not allow_precalculated:
-            # load data from slice
-            r_factor_coverage = load_slice_coverage(r_chrm, r_start, r_end)
-        else:
-            # load precalculated data for entire segment
-            r_factor_coverage = load_precalculated_factor_coverage(r_chrm, r_order, r_i)
-
-        # update coverage trackers
+        # for each region in region set, determine coverage of each factor
         if membership:
-            region_membership[:, i] = r_factor_coverage > 0
+            region_membership = np.zeros((len(gw_factor_coverage), len(regions)), dtype=bool)
         else:
-            factor_coverage += r_factor_coverage
-            region_coverage += (r_end - r_start)
-            segment_bin_count += (r_factor_coverage != 0).astype(int)
+            region_coverage = 0
+            factor_coverage = np.zeros(len(gw_factor_coverage))
+            segment_bin_count = np.zeros(len(gw_factor_coverage), dtype=int)
+
+        for i, r in enumerate(regions):
+            r_chrm = r['chromosome']
+            r_order = r["order"]
+            r_i = r["i"]
+            r_start = hilbert_pos_to_order(r_i, r_order, 14)
+            # cap to end of chromosome for proper normalization
+            r_end = min(hilbert_pos_to_order(r_i + 1, r_order, 14), CHR_SIZES_UCSC[r_chrm])
+
+            # collect coverage for each factor within region
+            if r_order not in precalculated_orders or not allow_precalculated:
+                # load data from slice
+                r_factor_coverage = load_slice_coverage(r_chrm, r_start, r_end, h5_file=f)
+            else:
+                # load precalculated data for entire segment
+                r_factor_coverage = load_precalculated_factor_coverage(r_chrm, r_order, r_i, h5_file=f)
+
+            # update coverage trackers
+            if membership:
+                region_membership[:, i] = r_factor_coverage > 0
+            else:
+                factor_coverage += r_factor_coverage
+                region_coverage += (r_end - r_start)
+                segment_bin_count += (r_factor_coverage != 0).astype(int)
 
     if not membership:
         # calculate factor enrichment
@@ -102,12 +110,12 @@ def get_region_set_factor_enrichments(regions, allow_precalculated=True, members
     return region_membership if membership else (enr, segment_bin_count) 
 
 
-def get_top_factors(enr, segment_bin_count, N, factor_exclusion, corank=False, count=True, enrichment_threshold=None, exclude_occ=True):
+def get_top_factors(enr, segment_bin_count, N, factor_exclusion, corank=False, count=True, enrichment_threshold=None, exclude_occ=True, h5_file=None):
     """
     Collects the top N factors by enrichment value. Filters out excluded factors. 
     """
     # collect all factors
-    factors = load_all_factors()
+    factors = load_all_factors(h5_file=h5_file)
     
     # exclude factors
     factor_exclusion = np.array([f"{f['dataset']}.{f['factor']}" for f in factor_exclusion])
@@ -136,7 +144,7 @@ def get_top_factors(enr, segment_bin_count, N, factor_exclusion, corank=False, c
     return factors[top_factor_inds], enr[top_factor_inds], segment_bin_count[top_factor_inds]
 
 
-def parse_membership(region_membership, factor_exclusion=[]):
+def parse_membership(region_membership, factor_exclusion=[], h5_file=None):
     """
     Parses membership for each factor and returns factor names in which region has membership
     """
@@ -144,7 +152,7 @@ def parse_membership(region_membership, factor_exclusion=[]):
     start = time.time()
 
     # load factor names
-    factors = load_all_factors()
+    factors = load_all_factors(h5_file=h5_file)
 
     # exclude factors
     factor_exclusion = np.array([f"{f['dataset']}.{f['factor']}" for f in factor_exclusion])
@@ -156,7 +164,7 @@ def parse_membership(region_membership, factor_exclusion=[]):
     return factors[region_membership]
 
 
-def find_overlapping_segments(region, factors_to_test, splitorder=4):
+def find_overlapping_segments(region, factors_to_test, splitorder=4, h5_file=None):
     """
     Tests overlap of factor segments with region. Returns overlapping segments.
     """
@@ -169,7 +177,7 @@ def find_overlapping_segments(region, factors_to_test, splitorder=4):
     h5_dataset_name = f"splitorder_{splitorder}.{r_splitorder_pos}"
 
     overlapping_segments = {}
-    with h5py.File(order_independent_filtering_path, 'r') as f:
+    with _open_enrichment_h5(h5_file) as f:
         for factor in factors_to_test:
 
             # load factor data from region split (chromosome and splitorder position)
@@ -234,14 +242,18 @@ def region_set_enrichment():
     allow_precalculated = request_info['allow_precalculated'] if 'allow_precalculated' in request_info else True
     allow_precalculated = allow_precalculated.lower() == "true" if type(allow_precalculated) == str else allow_precalculated
 
-    # test factors for enrichment within region set
-    enr, segment_bin_count = get_region_set_factor_enrichments(regions, allow_precalculated=allow_precalculated)
-    # collect the top N factors by enrichment
-    top_factors, top_enr, top_counts = get_top_factors(
-        enr, segment_bin_count, N, 
-        factor_exclusion, enrichment_threshold=enrichment_threshold, 
-        exclude_occ=False
-    )
+    with _open_enrichment_h5() as h5_file:
+        # test factors for enrichment within region set
+        enr, segment_bin_count = get_region_set_factor_enrichments(
+            regions, allow_precalculated=allow_precalculated, h5_file=h5_file
+        )
+        # collect the top N factors by enrichment
+        top_factors, top_enr, top_counts = get_top_factors(
+            enr, segment_bin_count, N, 
+            factor_exclusion, enrichment_threshold=enrichment_threshold, 
+            exclude_occ=False,
+            h5_file=h5_file,
+        )
     # refactor for return
     return_arr = generate_overlap_return_data(top_factors, top_enr, top_counts)
 
@@ -261,14 +273,17 @@ def single_region_factor_query():
     allow_precalculated = request_info['allow_precalculated'] if 'allow_precalculated' in request_info else True
     allow_precalculated = allow_precalculated.lower() == "true" if type(allow_precalculated) == str else allow_precalculated
 
-    # test factors for membership within region
-    region_membership = get_region_set_factor_enrichments([region], allow_precalculated=allow_precalculated, membership=True)
+    with _open_enrichment_h5() as h5_file:
+        # test factors for membership within region
+        region_membership = get_region_set_factor_enrichments(
+            [region], allow_precalculated=allow_precalculated, membership=True, h5_file=h5_file
+        )
 
-    # determine factors for which region has membership
-    factors_to_test = parse_membership(region_membership, factor_exclusion)
+        # determine factors for which region has membership
+        factors_to_test = parse_membership(region_membership, factor_exclusion, h5_file=h5_file)
 
-    # find overlapping segments
-    overlapping_segments = find_overlapping_segments(region, factors_to_test)
+        # find overlapping segments
+        overlapping_segments = find_overlapping_segments(region, factors_to_test, h5_file=h5_file)
 
     return_arr = generate_single_region_return_data(overlapping_segments)
 

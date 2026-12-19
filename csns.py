@@ -4,7 +4,16 @@ import json
 import h5py
 import os
 import time
-from common import TabixQueryError, hilbert_pos_to_order, tabix_query
+from common import (
+    DEFAULT_THRESHOLD,
+    TabixQueryError,
+    _CHROMOSOME_RE,
+    hilbert_pos_to_order,
+    tabix_query,
+    filter_valid_gene_names,
+    format_tabix_interval,
+    validate_p_threshold,
+)
 from constants import full_gene_path, partial_csn_dir, geneset_enrichment
 
 # Create a Blueprint
@@ -172,9 +181,11 @@ def generate_region_return(regions):
 
 def get_genes(chrm, start, end):
     """
-    Given chromosome, start, and end, finds the genes overlapping the region.
+    Given chromosome, start, and end (0-based half-open [start, end)), finds the genes overlapping the region.
     """
-    coords = f"{chrm}:{start}-{end}"
+    start_i = int(start)
+    end_i = int(end)
+    coords = format_tabix_interval(chrm, start_i, end_i)
     genes = tabix_query(coords, full_gene_path)
     genes_arr = [
         {
@@ -188,9 +199,9 @@ def get_genes(chrm, start, end):
             'end': int(g[7]),
             'description': str(g[10]) if len(g) > 10 else '',
             'in_gene': bool(
-                ((start <= int(g[6])) & (end > int(g[6]))) |
-                ((start < int(g[7])) & (end >= int(g[7]))) |
-                ((start >= int(g[6])) & (end <= int(g[7])))
+                ((start_i <= int(g[6])) & (end_i > int(g[6]))) |
+                ((start_i < int(g[7])) & (end_i >= int(g[7]))) |
+                ((start_i >= int(g[6])) & (end_i <= int(g[7])))
             )
         } for g in genes
     ]
@@ -209,9 +220,10 @@ def collect_genes_for_regions(regions):
         if 'top_positions' in region:
             region_genes = []
             for pos in region['top_positions']:
-                genes_arr = get_genes(region['chromosome'], pos, pos)
+                pos_i = int(pos)
+                genes_arr = get_genes(region['chromosome'], pos_i, pos_i + 1)
                 region_genes.append({
-                    'i': int(pos),
+                    'i': pos_i,
                     'genes': genes_arr
                 })
             region['genes'] = region_genes
@@ -276,7 +288,47 @@ def generate_partial_path_return(regions, regions_factors, regions_scores, genes
     if geneset_data is not None:
         return_object["genesets"] = geneset_data
 
-    return json.dumps(return_object)
+    return json.dumps(return_object, allow_nan=False)
+
+
+def _validate_region_entries(regions):
+    """Validate region dicts for /csns/paths_by_order before HDF5 or tabix access."""
+    for idx, region in enumerate(regions):
+        if not isinstance(region, dict):
+            raise ValueError(f"Region at index {idx} must be an object")
+        chrm = region.get('chromosome')
+        if not isinstance(chrm, str) or not _CHROMOSOME_RE.match(chrm.strip()):
+            raise ValueError(f"Region at index {idx} has invalid 'chromosome'")
+        order = region.get('order')
+        if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)):
+            raise ValueError(f"Region at index {idx} has invalid 'order'")
+        order_i = int(order)
+        if order_i < 0 or order_i > 14:
+            raise ValueError(f"Region at index {idx} has out-of-range 'order'")
+        pos_i = region.get('i')
+        if isinstance(pos_i, (bool, np.bool_)) or not isinstance(pos_i, (int, np.integer)) or int(pos_i) < 0:
+            raise ValueError(f"Region at index {idx} has invalid 'i'")
+        if 'top_positions' in region:
+            top_positions = region['top_positions']
+            if not isinstance(top_positions, (list, tuple, np.ndarray)):
+                raise ValueError(f"Region at index {idx} has invalid 'top_positions'")
+            for pos in top_positions:
+                if isinstance(pos, (bool, np.bool_)) or not isinstance(pos, (int, np.integer)) or int(pos) < 0:
+                    raise ValueError(f"Region at index {idx} has invalid entry in 'top_positions'")
+
+
+def _extract_region_gene_names(region_genes):
+    """
+    Extracts valid gene names from either flat gene dicts or nested
+    {'i': pos, 'genes': [...]} records while filtering out empty/placeholder names.
+    """
+    raw_names = []
+    for entry in region_genes or []:
+        if isinstance(entry, dict) and 'genes' in entry:
+            raw_names.extend(_extract_region_gene_names(entry['genes']))
+        elif isinstance(entry, dict):
+            raw_names.append(entry.get('name'))
+    return filter_valid_gene_names(raw_names)
 
 
 @csns_bp.route("paths_by_order", methods=['POST'])  # was partial_paths_for_regions
@@ -289,7 +341,18 @@ def paths_by_order():
         return jsonify({"error": "Request JSON must include a 'regions' list"}), 400
 
     regions = request_info['regions']  # [{chromosome, order, i}, ...]
-    threshold = request_info.get("threshold", 0.05)  # default geneset p-value threshold is 0.05
+    try:
+        _validate_region_entries(regions)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if "threshold" in request_info:
+        try:
+            threshold = validate_p_threshold(request_info["threshold"])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    else:
+        threshold = DEFAULT_THRESHOLD  # default geneset p-value threshold is 0.05
     membership = str(request_info.get("membership", "False")).lower() == "true"  # default geneset membership is False, convert to boolean
     bonferroni = str(request_info.get("bonferroni", "False")).lower() == "true"  # default geneset bonferroni correction is False, convert to boolean
 
@@ -300,19 +363,23 @@ def paths_by_order():
     # get genes for each region
     try:
         regions = collect_genes_for_regions(regions)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     except TabixQueryError:
         return jsonify({"error": "Gene annotation query failed"}), 503
 
     if membership:
         # collect geneset membership for each region independently
         for region in regions:
-            region_genes = [g["name"] for g in region["genes"]]
+            region_genes = _extract_region_gene_names(region["genes"])
             p = geneset_enrichment.perform_geneset_hypergeometric_test(region_genes, membership=membership, bonferroni=bonferroni)
             geneset_data = geneset_enrichment.generate_geneset_return_data(p, threshold=threshold)
             region["genesets"] = geneset_data
     else:
         # collect geneset enrichments for region set as a whole
-        genes_for_test = [g["name"] for region in regions for g in region["genes"]]
+        genes_for_test = [
+            name for region in regions for name in _extract_region_gene_names(region["genes"])
+        ]
         p = geneset_enrichment.perform_geneset_hypergeometric_test(genes_for_test, membership=membership, bonferroni=bonferroni)
         geneset_data = geneset_enrichment.generate_geneset_return_data(p, threshold=threshold)
 
