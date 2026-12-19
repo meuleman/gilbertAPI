@@ -4,7 +4,15 @@ import json
 import h5py
 import os
 import time
-from common import TabixQueryError, hilbert_pos_to_order, tabix_query, filter_valid_gene_names
+from common import (
+    DEFAULT_THRESHOLD,
+    TabixQueryError,
+    hilbert_pos_to_order,
+    tabix_query,
+    filter_valid_gene_names,
+    format_tabix_interval,
+    validate_p_threshold,
+)
 from constants import full_gene_path, partial_csn_dir, geneset_enrichment
 
 # Create a Blueprint
@@ -172,9 +180,11 @@ def generate_region_return(regions):
 
 def get_genes(chrm, start, end):
     """
-    Given chromosome, start, and end, finds the genes overlapping the region.
+    Given chromosome, start, and end (0-based half-open [start, end)), finds the genes overlapping the region.
     """
-    coords = f"{chrm}:{start}-{end}"
+    start_i = int(start)
+    end_i = int(end)
+    coords = format_tabix_interval(chrm, start_i, end_i)
     genes = tabix_query(coords, full_gene_path)
     genes_arr = [
         {
@@ -188,9 +198,9 @@ def get_genes(chrm, start, end):
             'end': int(g[7]),
             'description': str(g[10]) if len(g) > 10 else '',
             'in_gene': bool(
-                ((start <= int(g[6])) & (end > int(g[6]))) |
-                ((start < int(g[7])) & (end >= int(g[7]))) |
-                ((start >= int(g[6])) & (end <= int(g[7])))
+                ((start_i <= int(g[6])) & (end_i > int(g[6]))) |
+                ((start_i < int(g[7])) & (end_i >= int(g[7]))) |
+                ((start_i >= int(g[6])) & (end_i <= int(g[7])))
             )
         } for g in genes
     ]
@@ -209,9 +219,10 @@ def collect_genes_for_regions(regions):
         if 'top_positions' in region:
             region_genes = []
             for pos in region['top_positions']:
-                genes_arr = get_genes(region['chromosome'], pos, pos)
+                pos_i = int(pos)
+                genes_arr = get_genes(region['chromosome'], pos_i, pos_i + 1)
                 region_genes.append({
-                    'i': int(pos),
+                    'i': pos_i,
                     'genes': genes_arr
                 })
             region['genes'] = region_genes
@@ -303,7 +314,13 @@ def paths_by_order():
         return jsonify({"error": "Request JSON must include a 'regions' list"}), 400
 
     regions = request_info['regions']  # [{chromosome, order, i}, ...]
-    threshold = request_info.get("threshold", 0.05)  # default geneset p-value threshold is 0.05
+    if "threshold" in request_info:
+        try:
+            threshold = validate_p_threshold(request_info["threshold"])
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, allow_nan=False), 400
+    else:
+        threshold = DEFAULT_THRESHOLD  # default geneset p-value threshold is 0.05
     membership = str(request_info.get("membership", "False")).lower() == "true"  # default geneset membership is False, convert to boolean
     bonferroni = str(request_info.get("bonferroni", "False")).lower() == "true"  # default geneset bonferroni correction is False, convert to boolean
 

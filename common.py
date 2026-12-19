@@ -1,4 +1,5 @@
 import h5py
+import math
 import numpy as np
 import threading
 import time
@@ -34,6 +35,41 @@ def filter_valid_gene_names(genes):
             if stripped and stripped.lower() not in _PLACEHOLDER_GENE_NAMES:
                 valid.append(stripped)
     return valid
+
+
+def format_tabix_interval(chromosome, start, end):
+    """
+    Convert a 0-based half-open genomic interval [start, end) to a
+    1-based inclusive tabix BED query string 'chr:start+1-end'.
+    """
+    if not isinstance(chromosome, str) or not chromosome.strip():
+        raise ValueError("Invalid chromosome for tabix query")
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, (int, np.integer))
+        or not isinstance(end, (int, np.integer))
+    ):
+        raise ValueError("Interval start and end must be integers")
+    start_i = int(start)
+    end_i = int(end)
+    if start_i < 0:
+        raise ValueError(f"Interval start must be non-negative (got {start_i})")
+    if end_i <= start_i:
+        raise ValueError(
+            f"Half-open interval end must be greater than start (got [{start_i}, {end_i}))"
+        )
+    return f"{chromosome.strip()}:{start_i + 1}-{end_i}"
+
+
+def validate_p_threshold(threshold):
+    """Validate a p-value threshold as a finite real number in (0, 1]."""
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float, np.number)):
+        raise ValueError("Parameter 'threshold' must be a finite number in (0, 1]")
+    val = float(threshold)
+    if not math.isfinite(val) or val <= 0.0 or val > 1.0:
+        raise ValueError("Parameter 'threshold' must be a finite number in (0, 1]")
+    return val
 
 # index functions
 def fetch_indices_scores(
@@ -233,6 +269,7 @@ class GenesetEnrichment:
         Sorts the p-values and genesets and returns a list of genesets with p-values less than threshold
         """
         start = time.time()
+        threshold_val = validate_p_threshold(threshold)
 
         # sort by p-value (or membership)
         sort_order = np.argsort(p)
@@ -254,7 +291,7 @@ class GenesetEnrichment:
                     "geneset": gs, 
                     "p": float(p), 
                     "genes": self.genes[self.gsXgene[i]].tolist()
-                } for gs, p, i in zip(genesets_sorted, p_sorted, sort_order) if p < threshold
+                } for gs, p, i in zip(genesets_sorted, p_sorted, sort_order) if p < threshold_val
             ]
 
         print(f"Time to generate geneset return data: {time.time() - start}", flush=True)

@@ -11,6 +11,8 @@ import importlib
 import json
 import os
 import pickle
+import shutil
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -83,7 +85,8 @@ def _build_fixture_dir(root):
             {"max_order_13.chr1": np.zeros((10, 10), dtype=int)},
         )
 
-    # GWAS fixture: valid hit, out-of-range positive index, negative index, malformed 1D dataset, empty 2x0
+    # GWAS fixture: valid hit, out-of-range positive index, negative index, malformed 1D dataset,
+    # non-integer trait index, empty 2x0, NaN score, +Inf score, -Inf score
     _write_h5(
         os.path.join(root, "gwas/ukbb.94_traits.0.5_pip.h5"),
         {
@@ -94,6 +97,9 @@ def _build_fixture_dir(root):
             "chr1:14": np.array([0.0, 0.5]),  # malformed 1D record
             "chr1:15": np.array([[0.5], [0.9]]),  # non-integer trait index
             "chr1:16": np.zeros((2, 0), dtype=float),  # valid empty record
+            "chr1:17": np.array([[0.0], [np.nan]]),  # nonfinite NaN score
+            "chr1:18": np.array([[0.0], [np.inf]]),  # nonfinite +Inf score
+            "chr1:19": np.array([[0.0], [-np.inf]]),  # nonfinite -Inf score
         },
     )
 
@@ -104,6 +110,7 @@ _MANAGED_MODULES = (
     "geneset_enrichment",
     "data_filtering",
     "gwas",
+    "genes",
     "csns",
     "region_set_enrichment",
 )
@@ -129,6 +136,7 @@ def api_env(tmp_path, monkeypatch):
         geneset_enrichment = importlib.import_module("geneset_enrichment")
         data_filtering = importlib.import_module("data_filtering")
         gwas = importlib.import_module("gwas")
+        genes = importlib.import_module("genes")
         csns = importlib.import_module("csns")
         region_set_enrichment = importlib.import_module("region_set_enrichment")
 
@@ -136,6 +144,7 @@ def api_env(tmp_path, monkeypatch):
         app.register_blueprint(geneset_enrichment.geneset_enrichment_bp, url_prefix="/genesetEnrichment")
         app.register_blueprint(data_filtering.data_filtering_bp, url_prefix="/dataFiltering")
         app.register_blueprint(gwas.gwas_bp, url_prefix="/gwas")
+        app.register_blueprint(genes.genes_bp, url_prefix="/genes")
         app.register_blueprint(csns.csns_bp, url_prefix="/csns")
         app.register_blueprint(region_set_enrichment.region_set_enrichment_bp, url_prefix="/regionSetEnrichment")
 
@@ -146,6 +155,7 @@ def api_env(tmp_path, monkeypatch):
             "geneset_enrichment": geneset_enrichment,
             "data_filtering": data_filtering,
             "gwas": gwas,
+            "genes": genes,
             "csns": csns,
             "region_set_enrichment": region_set_enrichment,
             "data_dir": data_dir,
@@ -193,6 +203,30 @@ def test_geneset_enrichment_standalone_routes_work_and_unknown_returns_404(api_e
     assert client.post("/genesetEnrichment/geneset_enrichment", json={}).status_code == 400
     assert client.post("/genesetEnrichment/geneset_enrichment", json={"genes": "G0"}).status_code == 400
     assert client.post("/genesetEnrichment/geneset_to_genes", json={}).status_code == 400
+
+    # Invalid thresholds (non-numeric, bool, out-of-domain, None, NaN/Inf) return clean 400 (never 500)
+    for bad_threshold in ("bad", "0.05", None, True, False, 0, 0.0, -0.1, 1.5, [0.05], {}):
+        bad_resp = client.post(
+            "/genesetEnrichment/geneset_enrichment",
+            json={"genes": ["G0"], "threshold": bad_threshold},
+        )
+        assert bad_resp.status_code == 400, f"threshold={bad_threshold!r} returned {bad_resp.status_code}"
+        assert "error" in json.loads(bad_resp.data)
+
+    # Nonfinite NaN/Infinity JSON thresholds also return 400
+    for raw_val in ("NaN", "Infinity", "-Infinity"):
+        raw_resp = client.post(
+            "/genesetEnrichment/geneset_enrichment",
+            data=f'{{"genes": ["G0"], "threshold": {raw_val}}}',
+            content_type="application/json",
+        )
+        assert raw_resp.status_code == 400, raw_val
+        assert "error" in json.loads(raw_resp.data)
+
+    # Boundary valid threshold 1.0 succeeds and preserves p = 0.0625
+    max_resp = client.post("/genesetEnrichment/geneset_enrichment", json={"genes": ["G0"], "threshold": 1.0})
+    assert max_resp.status_code == 200
+    assert json.loads(max_resp.data)[0]["p"] == pytest.approx(0.0625)
 
 
 # ---------------------------------------------------------------- 2. data_filtering.py
@@ -288,15 +322,20 @@ def test_gwas_distinguishes_missing_position_from_invalid_trait_index_and_malfor
         {"chromosome": "chr1", "index": 16, "trait_names": [], "scores": []},
     ]
 
-    # Out-of-range positive trait index must error (NOT return empty arrays!)
+    def _strict_loads(raw_bytes):
+        def _reject(token):
+            raise ValueError(f"Non-standard JSON constant emitted: {token}")
+        return json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject)
+
+    # Out-of-range positive trait index must error cleanly (NOT return empty arrays!)
     with pytest.raises(IndexError):
         gwas.fetch_gwas("chr1", 11)
     bad_idx_resp = client.post(
         "/gwas/gwas_for_positions",
         json={"positions": [{"chromosome": "chr1", "index": 11}]},
     )
-    assert bad_idx_resp.status_code in (400, 404)
-    assert "error" in json.loads(bad_idx_resp.data)
+    assert bad_idx_resp.status_code == 500
+    assert "error" in _strict_loads(bad_idx_resp.data)
 
     # Negative trait index must not wrap around silently
     with pytest.raises(IndexError):
@@ -305,27 +344,58 @@ def test_gwas_distinguishes_missing_position_from_invalid_trait_index_and_malfor
         "/gwas/gwas_for_positions",
         json={"positions": [{"chromosome": "chr1", "index": 13}]},
     )
-    assert neg_idx_resp.status_code in (400, 404)
+    assert neg_idx_resp.status_code == 500
+    assert "error" in _strict_loads(neg_idx_resp.data)
 
-    # Malformed 1D dataset and non-integer trait index return 400
+    # Malformed 1D dataset and non-integer trait index return structured 500
     with pytest.raises(ValueError):
         gwas.fetch_gwas("chr1", 14)
     assert client.post(
         "/gwas/gwas_for_positions",
         json={"positions": [{"chromosome": "chr1", "index": 14}]},
-    ).status_code == 400
+    ).status_code == 500
 
     with pytest.raises(ValueError):
         gwas.fetch_gwas("chr1", 15)
     assert client.post(
         "/gwas/gwas_for_positions",
         json={"positions": [{"chromosome": "chr1", "index": 15}]},
-    ).status_code == 400
+    ).status_code == 500
 
-    # Malformed request payloads return 400
+    # Nonfinite NaN / +Inf / -Inf stored scores MUST NEVER return 200 or invalid JSON
+    for bad_pos in (17, 18, 19):
+        with pytest.raises(ValueError):
+            gwas.fetch_gwas("chr1", bad_pos)
+        single_resp = client.post(
+            "/gwas/gwas_for_positions",
+            json={"positions": [{"chromosome": "chr1", "index": bad_pos}]},
+        )
+        assert single_resp.status_code == 500
+        assert "error" in _strict_loads(single_resp.data)
+
+        # Two-position batch with valid 1st record and damaged 2nd record fails entire batch cleanly
+        batch_resp = client.post(
+            "/gwas/gwas_for_positions",
+            json={
+                "positions": [
+                    {"chromosome": "chr1", "index": 10},
+                    {"chromosome": "chr1", "index": bad_pos},
+                ]
+            },
+        )
+        assert batch_resp.status_code == 500
+        assert "error" in _strict_loads(batch_resp.data)
+
+    # Malformed request payloads & negative/bool/non-int input positions return 400
     assert client.post("/gwas/gwas_for_positions", json={}).status_code == 400
     assert client.post("/gwas/gwas_for_positions", json={"positions": [{}]}).status_code == 400
     assert client.post("/gwas/gwas_for_positions", json={"positions": [{"chromosome": "chr1", "index": "bad"}]}).status_code == 400
+    assert client.post("/gwas/gwas_for_positions", json={"positions": [{"chromosome": "chr1", "index": -1}]}).status_code == 400
+    assert client.post("/gwas/gwas_for_positions", json={"positions": [{"chromosome": "chr1", "index": True}]}).status_code == 400
+    assert client.post("/gwas/gwas_for_positions", json={"positions": [{"chromosome": "chr1", "index": 1.5}]}).status_code == 400
+    assert client.post("/gwas/gwas_for_positions", json={"positions": [{"chromosome": "  ", "index": 10}]}).status_code == 400
+    with pytest.raises(ValueError):
+        gwas.fetch_gwas("chr1", -1)
 
     # Audited fetch_indices_scores in common.py catches absent KeyError narrowly
     constants = api_env["constants"]
@@ -506,3 +576,143 @@ def test_region_set_enrichment_reuses_single_h5_handle_and_matches_oracle(api_en
         }
     ]
     assert constants.order_independent_filtering_path.endswith("overlap_merged.h5")
+
+
+# ---------------------------------------------------------------- 7. Half-open to 1-based tabix boundary parity
+
+def test_format_tabix_interval_and_route_queries(api_env):
+    common = api_env["common"]
+    genes = api_env["genes"]
+    csns = api_env["csns"]
+    client = api_env["client"]
+
+    # Unit checks for 0-based half-open [start, end) -> 1-based inclusive chr:(start+1)-end
+    assert common.format_tabix_interval("chr1", 0, 1) == "chr1:1-1"
+    assert common.format_tabix_interval("chr1", 0, 10) == "chr1:1-10"
+    assert common.format_tabix_interval("chr1", 10, 11) == "chr1:11-11"
+    assert common.format_tabix_interval("chr1", np.int64(10), np.int64(11)) == "chr1:11-11"
+    assert common.format_tabix_interval("chr2", 99161426, 99181352) == "chr2:99161427-99181352"
+
+    for bad_args in (
+        ("", 0, 1),
+        ("chr1", -1, 1),
+        ("chr1", 10, 10),
+        ("chr1", 10, 9),
+        ("chr1", True, 2),
+        ("chr1", 0, False),
+        ("chr1", 0.5, 2),
+    ):
+        with pytest.raises(ValueError):
+            common.format_tabix_interval(*bad_args)
+
+    # Verify both /genes/fetch_genes (Hilbert & explicit) and /csns/paths_by_order emit 1-based inclusive queries
+    seen_genes = []
+    with patch.object(genes, "tabix_query", side_effect=lambda q, p: seen_genes.append(q) or []):
+        r1 = client.post(
+            "/genes/fetch_genes",
+            json={
+                "regions": [
+                    {"chromosome": "chr1", "order": 14, "i": 0},
+                    {"chromosome": "chr1", "order": 14, "i": 10},
+                    {"coordinates": "chr1:0-10"},
+                    {"coordinates": "chr1:10-11"},
+                ]
+            },
+        )
+        assert r1.status_code == 200
+        assert seen_genes == ["chr1:1-1", "chr1:11-11", "chr1:1-10", "chr1:11-11"]
+
+        # Malformed or empty half-open coordinates rejected with 400
+        for bad_coord in ("chr1:10-10", "chr1:11-10", "chr1:-1-5", "chr1:bad"):
+            bad = client.post("/genes/fetch_genes", json={"regions": [{"coordinates": bad_coord}]})
+            assert bad.status_code == 400, bad_coord
+
+    seen_csns = []
+    with patch.object(csns, "tabix_query", side_effect=lambda q, p: seen_csns.append(q) or []):
+        r2 = client.post(
+            "/csns/paths_by_order",
+            json={"regions": [{"chromosome": "chr1", "order": 14, "i": 10}], "threshold": 0.1},
+        )
+        assert r2.status_code == 200
+        assert seen_csns == ["chr1:11-11"]
+
+        # Invalid threshold on /csns/paths_by_order also returns clean 400
+        bad_t = client.post(
+            "/csns/paths_by_order",
+            json={"regions": [{"chromosome": "chr1", "order": 14, "i": 10}], "threshold": "bad"},
+        )
+        assert bad_t.status_code == 400
+
+        # top_positions path uses half-open [pos, pos+1) -> 1-based inclusive (pos+1)-(pos+1)
+        seen_csns.clear()
+        csns.collect_genes_for_regions([{"chromosome": "chr1", "top_positions": np.array([0, 10])}])
+        assert seen_csns == ["chr1:1-1", "chr1:11-11"]
+
+
+def test_real_tabix_one_base_boundary_excludes_adjacent_genes_and_restores_enrichment(api_env):
+    if not (shutil.which("tabix") and shutil.which("bgzip")):
+        pytest.skip("tabix/bgzip not installed on PATH")
+
+    constants = api_env["constants"]
+    client = api_env["client"]
+    bed_path = constants.full_gene_path
+    os.makedirs(os.path.dirname(bed_path), exist_ok=True)
+
+    # Sorted 0-based half-open BED intervals:
+    # - GZERO: [0, 1) at coordinate 0
+    # - G1: [9, 10) left-adjacent to [10, 11) (ends at 10 -> MUST be excluded for [10, 11))
+    # - G0: [10, 11) exact single-base target (member of TEST -> p = 1/16 = 0.0625)
+    # - G2: [11, 12) right-adjacent to [10, 11) (starts at 11 -> MUST be excluded for [10, 11))
+    # - GLEFT20: [15, 20), GEXPLICIT: [20, 25), GRIGHT25: [25, 30) for explicit range boundary test
+    bed_rows = [
+        (0, 1, "GZERO"),
+        (9, 10, "G1"),
+        (10, 11, "G0"),
+        (11, 12, "G2"),
+        (15, 20, "GLEFT20"),
+        (20, 25, "GEXPLICIT"),
+        (25, 30, "GRIGHT25"),
+    ]
+    bed_text = "".join(
+        f"chr1\t{s}\t{e}\t{name}\tID{name}\t1\t{s}\t{e}\t0\t30\tdesc\n"
+        for s, e, name in bed_rows
+    )
+    with open(bed_path, "wb") as out_fh:
+        subprocess.run(["bgzip", "-c"], input=bed_text.encode("utf-8"), stdout=out_fh, check=True)
+    subprocess.run(["tabix", "-p", "bed", bed_path], check=True)
+
+    # 1) Single base [10, 11) via BOTH /genes/fetch_genes and /csns/paths_by_order:
+    #    excludes left-adjacent G1 ([9, 10)) and right-adjacent G2 ([11, 12)), yields G0 alone!
+    cell_10 = {"chromosome": "chr1", "order": 14, "i": 10}
+    genes_10 = client.post("/genes/fetch_genes", json={"regions": [cell_10]})
+    assert genes_10.status_code == 200
+    assert [(g["name"], g["in_gene"]) for g in json.loads(genes_10.data)["genes"][0]] == [("G0", True)]
+
+    csn_10 = client.post("/csns/paths_by_order", json={"regions": [cell_10], "threshold": 0.1})
+    assert csn_10.status_code == 200
+    csn_body = json.loads(csn_10.data)
+    assert [(g["name"], g["in_gene"]) for g in csn_body["regions"][0]["genes"]] == [("G0", True)]
+    assert len(csn_body["genesets"]) == 1
+    assert csn_body["genesets"][0]["geneset"] == "TEST"
+    assert csn_body["genesets"][0]["p"] == pytest.approx(0.0625)
+
+    # 2) Coordinate 0 [0, 1) via both routes
+    cell_0 = {"chromosome": "chr1", "order": 14, "i": 0}
+    genes_0 = client.post("/genes/fetch_genes", json={"regions": [cell_0]})
+    assert genes_0.status_code == 200
+    assert [(g["name"], g["in_gene"]) for g in json.loads(genes_0.data)["genes"][0]] == [("GZERO", True)]
+
+    csn_0 = client.post("/csns/paths_by_order", json={"regions": [cell_0], "threshold": 0.1})
+    assert csn_0.status_code == 200
+    assert [(g["name"], g["in_gene"]) for g in json.loads(csn_0.data)["regions"][0]["genes"]] == [("GZERO", True)]
+
+    # 3) Explicit half-open coordinate strings exclude both left and right neighbors
+    exp_resp = client.post(
+        "/genes/fetch_genes",
+        json={"regions": [{"coordinates": "chr1:10-11"}, {"coordinates": "chr1:20-25"}]},
+    )
+    assert exp_resp.status_code == 200
+    exp_genes = json.loads(exp_resp.data)["genes"]
+    assert [(g["name"], g["in_gene"]) for g in exp_genes[0]] == [("G0", True)]
+    assert [(g["name"], g["in_gene"]) for g in exp_genes[1]] == [("GEXPLICIT", True)]
+

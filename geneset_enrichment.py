@@ -1,6 +1,7 @@
 import json
 from flask import Blueprint, request
 import numpy as np
+from common import DEFAULT_THRESHOLD, validate_p_threshold
 from constants import geneset_enrichment as geneset_engine
 
 
@@ -26,12 +27,20 @@ def geneset_enrichment():
     try:
         request_info = request.get_json(silent=True)
         if not isinstance(request_info, dict) or "genes" not in request_info:
-            return json.dumps({"error": "Missing required parameter: genes"}), 400
+            return json.dumps({"error": "Missing required parameter: genes"}, allow_nan=False), 400
         
         genes_for_test = request_info["genes"]
         if not isinstance(genes_for_test, list):
-            return json.dumps({"error": "Parameter 'genes' must be a list"}), 400
-        threshold = request_info.get("threshold", 0.05)
+            return json.dumps({"error": "Parameter 'genes' must be a list"}, allow_nan=False), 400
+
+        if "threshold" in request_info:
+            try:
+                threshold = validate_p_threshold(request_info["threshold"])
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)}, allow_nan=False), 400
+        else:
+            threshold = DEFAULT_THRESHOLD
+
         membership = str(request_info.get("membership", "False")).lower() == "true"
         bonferroni = str(request_info.get("bonferroni", "False")).lower() == "true"
 
@@ -47,10 +56,10 @@ def geneset_enrichment():
             p, 
             threshold=threshold
         )
-        return json.dumps(return_list)
+        return json.dumps(return_list, allow_nan=False)
 
     except Exception as e:
-        return json.dumps({"error": str(e)}), 500
+        return json.dumps({"error": str(e)}, allow_nan=False), 500
 
 
 @geneset_enrichment_bp.route("geneset_to_genes", methods=['POST'])
@@ -67,15 +76,17 @@ def geneset_to_genes():
     try:
         request_info = request.get_json(silent=True)
         if not isinstance(request_info, dict) or "geneset" not in request_info:
-            return json.dumps({"error": "Missing required parameter: geneset"}), 400
+            return json.dumps({"error": "Missing required parameter: geneset"}, allow_nan=False), 400
         
         # get genes in geneset
         geneset = request_info['geneset']
+        if not isinstance(geneset, str) or not geneset.strip():
+            return json.dumps({"error": "Parameter 'geneset' must be a non-empty string"}, allow_nan=False), 400
         geneset_genes = geneset_engine.get_geneset_genes(geneset)
-        return json.dumps(geneset_genes)
+        return json.dumps(geneset_genes, allow_nan=False)
     
     except ValueError as e:
-        return json.dumps({"error": str(e)}), 404
+        return json.dumps({"error": str(e)}, allow_nan=False), 404
     
     except Exception as e:
-        return json.dumps({"error": str(e)}), 500
+        return json.dumps({"error": str(e)}, allow_nan=False), 500

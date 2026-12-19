@@ -3,7 +3,7 @@ import re
 import time
 import json
 from constants import full_gene_path
-from common import TabixQueryError, tabix_query, hilbert_pos_to_order
+from common import TabixQueryError, tabix_query, hilbert_pos_to_order, format_tabix_interval
 
 # Create a Blueprint
 genes_bp = Blueprint('genes_bp', __name__)
@@ -52,9 +52,9 @@ def _parse_region_queries(regions):
             r_chrm = match.group(1)
             r_start = int(match.group(2))
             r_end = int(match.group(3))
-            if r_end < r_start:
-                raise ValueError(f"Region at index {idx} has 'coordinates' end < start")
-            r_coordinates = f"{r_chrm}:{r_start}-{r_end}"
+            if r_end <= r_start:
+                raise ValueError(f"Region at index {idx} has 'coordinates' end <= start")
+            r_coordinates = format_tabix_interval(r_chrm, r_start, r_end)
         else:
             missing = [k for k in ("chromosome", "order", "i") if k not in r]
             if missing:
@@ -73,7 +73,7 @@ def _parse_region_queries(regions):
                 raise ValueError(f"Region at index {idx} has negative 'i'")
             r_start = int(hilbert_pos_to_order(r_i, r_order, 14))
             r_end = int(hilbert_pos_to_order(r_i + 1, r_order, 14))
-            r_coordinates = f"{r_chrm}:{r_start}-{r_end}"
+            r_coordinates = format_tabix_interval(r_chrm, r_start, r_end)
 
         parsed.append((r_coordinates, r_start, r_end))
     return parsed

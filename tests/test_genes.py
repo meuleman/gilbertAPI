@@ -150,7 +150,7 @@ def test_fetch_genes_normalizes_none_and_computes_in_gene(monkeypatch):
     assert [r["name"] for r in rows] == [None, "MITD1", "MRPL30", "DISTAL1"]
     assert [r["in_gene"] for r in rows] == [True, True, True, False]
     assert rows[0]["stable_ID"] == "ENSG00000273155"
-    assert seen_queries == [("chr2:99161426-99181352", genes.full_gene_path)]
+    assert seen_queries == [("chr2:99161427-99181352", genes.full_gene_path)]
 
 
 def test_fetch_genes_hilbert_region_and_bad_requests(monkeypatch):
