@@ -4,7 +4,7 @@ import json
 import h5py
 import os
 import time
-from common import TabixQueryError, hilbert_pos_to_order, tabix_query
+from common import TabixQueryError, hilbert_pos_to_order, tabix_query, filter_valid_gene_names
 from constants import full_gene_path, partial_csn_dir, geneset_enrichment
 
 # Create a Blueprint
@@ -279,6 +279,20 @@ def generate_partial_path_return(regions, regions_factors, regions_scores, genes
     return json.dumps(return_object)
 
 
+def _extract_region_gene_names(region_genes):
+    """
+    Extracts valid gene names from either flat gene dicts or nested
+    {'i': pos, 'genes': [...]} records while filtering out empty/placeholder names.
+    """
+    raw_names = []
+    for entry in region_genes or []:
+        if isinstance(entry, dict) and 'genes' in entry:
+            raw_names.extend(_extract_region_gene_names(entry['genes']))
+        elif isinstance(entry, dict):
+            raw_names.append(entry.get('name'))
+    return filter_valid_gene_names(raw_names)
+
+
 @csns_bp.route("paths_by_order", methods=['POST'])  # was partial_paths_for_regions
 def paths_by_order():
     """
@@ -306,13 +320,15 @@ def paths_by_order():
     if membership:
         # collect geneset membership for each region independently
         for region in regions:
-            region_genes = [g["name"] for g in region["genes"]]
+            region_genes = _extract_region_gene_names(region["genes"])
             p = geneset_enrichment.perform_geneset_hypergeometric_test(region_genes, membership=membership, bonferroni=bonferroni)
             geneset_data = geneset_enrichment.generate_geneset_return_data(p, threshold=threshold)
             region["genesets"] = geneset_data
     else:
         # collect geneset enrichments for region set as a whole
-        genes_for_test = [g["name"] for region in regions for g in region["genes"]]
+        genes_for_test = [
+            name for region in regions for name in _extract_region_gene_names(region["genes"])
+        ]
         p = geneset_enrichment.perform_geneset_hypergeometric_test(genes_for_test, membership=membership, bonferroni=bonferroni)
         geneset_data = geneset_enrichment.generate_geneset_return_data(p, threshold=threshold)
 

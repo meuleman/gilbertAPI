@@ -8,6 +8,7 @@ from subprocess import Popen, PIPE
 DEFAULT_THRESHOLD = 0.05
 NUM_ORDERS = 11
 TABIX_BIN = 'tabix'
+_PLACEHOLDER_GENE_NAMES = frozenset({"none", "null", "undefined", "nan"})
 
 
 class TabixQueryError(RuntimeError):
@@ -17,6 +18,22 @@ class TabixQueryError(RuntimeError):
         super().__init__(message)
         self.returncode = returncode
         self.stderr = stderr
+
+
+def filter_valid_gene_names(genes):
+    """
+    Returns trimmed gene names excluding None, non-strings, empty strings,
+    and placeholder values such as 'None' or 'null'.
+    """
+    if genes is None:
+        return []
+    valid = []
+    for gene in genes:
+        if isinstance(gene, str):
+            stripped = gene.strip()
+            if stripped and stripped.lower() not in _PLACEHOLDER_GENE_NAMES:
+                valid.append(stripped)
+    return valid
 
 # index functions
 def fetch_indices_scores(
@@ -34,7 +51,7 @@ def fetch_indices_scores(
     with h5py.File(file_path, 'r') as f:
         try:
             indices_scores = f[filter_key][:]
-        except:
+        except KeyError:
             indices_scores = np.array([], dtype="int32")
     return indices_scores
 
@@ -182,14 +199,20 @@ class GenesetEnrichment:
         """
         start = time.time()
 
-        # take the unique genes (in case neighboring regions point to the same gene)
-        genes_for_test = np.unique(genes_for_test)
+        # filter out empty/null/placeholder names and intersect with the tested universe
+        # before deduplicating so out-of-universe symbols do not inflate sample size N
+        valid_genes = filter_valid_gene_names(genes_for_test)
+        gene_universe = set(self.genes.tolist())
+        tested_genes = np.array(
+            sorted(gene_universe.intersection(valid_genes)),
+            dtype=self.genes.dtype,
+        )
 
         # perform hypergeometric test for each geneset
         M = len(self.genes)  # total number of genes
-        N = len(genes_for_test)  # number of provided genes to test geneset enrichment with
+        N = len(tested_genes)  # number of provided genes in the tested universe
         n = np.count_nonzero(self.gsXgene, axis=1)  # number of genes in each geneset
-        k = np.count_nonzero(self.gsXgene[:, np.isin(self.genes, genes_for_test)], axis=1)  # number of the provided genes in each geneset
+        k = np.count_nonzero(self.gsXgene[:, np.isin(self.genes, tested_genes)], axis=1)  # number of the provided genes in each geneset
 
         
         if membership:
